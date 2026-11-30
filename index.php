@@ -83,6 +83,21 @@ switch ($uri) {
         (new AlmacenController())->excel();
         break;
 
+    case 'almacen/auditoria':
+        require_once ROOT . '/app/controllers/AuditoriaInventarioController.php';
+        (new AuditoriaInventarioController())->index();
+        break;
+
+    case 'almacen/auditoria/ajuste':
+        require_once ROOT . '/app/controllers/AuditoriaInventarioController.php';
+        (new AuditoriaInventarioController())->ajuste();
+        break;
+
+    case 'almacen/auditoria/reconocer':
+        require_once ROOT . '/app/controllers/AuditoriaInventarioController.php';
+        (new AuditoriaInventarioController())->reconocer();
+        break;
+
     case 'almacen/categorias':
         require_once ROOT . '/app/controllers/AlmacenController.php';
         (new AlmacenController())->categorias();

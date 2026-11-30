@@ -92,6 +92,7 @@ class DescargoController {
         }
 
         if ($error === '') {
+            $comun['clave_op'] = Seguridad::claveOperacion('descargos/registrar');
             $res   = $this->model->crearVarios($comun, array_map(null, array_keys($items), array_values($items)));
             $error = $res['error'];
         }
@@ -101,9 +102,11 @@ class DescargoController {
             $_SESSION['descargo_old'] = $_POST;
         } else {
             $n = count($items);
-            $_SESSION['flash_success']   = $n === 1
-                ? 'Descargo registrado. Se descontaron ' . array_sum($items) . ' unidad(es) del inventario.'
-                : "Descargo de $n productos registrado (" . array_sum($items) . ' unidades).';
+            $_SESSION['flash_success']   = !empty($res['repetida'])
+                ? 'Ese descargo ya estaba registrado: no se volvió a descontar el stock.'
+                : ($n === 1
+                    ? 'Descargo registrado. Se descontaron ' . array_sum($items) . ' unidad(es) del inventario.'
+                    : "Descargo de $n productos registrado (" . array_sum($items) . ' unidades).');
             $_SESSION['descargo_acta'] = $res['grupo'];   // el listado abre el acta para imprimir
         }
         $this->redirect('descargos');

@@ -26,6 +26,11 @@
                 <!-- Veterinaria -->
                 <?php require ROOT . '/app/views/layouts/vet_selector.php'; ?>
 
+                <?php if (($usuario['rol'] ?? '') === 'admin'): ?>
+                <a class="btn btn-outline-primary btn-sm" href="<?= BASE_URL ?>/almacen/auditoria" title="Historial de movimientos y diferencias de stock">
+                    <i class="bi bi-clipboard-data me-1"></i>Auditoría
+                </a>
+                <?php endif; ?>
                 <button class="btn btn-primary-custom btn-sm" data-bs-toggle="modal" data-bs-target="#modalAgregarProducto">
                     <i class="bi bi-plus-lg me-1"></i> Agregar producto
                 </button>

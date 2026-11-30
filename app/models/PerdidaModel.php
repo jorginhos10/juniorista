@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/models/Inventario.php';
 
 class PerdidaModel {
 
@@ -13,8 +14,11 @@ class PerdidaModel {
         'propietario' => ['label' => 'Tomado por propietario', 'icon' => 'person-fill-down',           'color' => 'secondary'],
     ];
 
+    private Inventario $inv;
+
     public function __construct() {
         $this->db = Database::getInstance()->getConnection();
+        $this->inv = new Inventario();
     }
 
     // ── LISTADOS ──────────────────────────────────────────
@@ -68,14 +72,14 @@ class PerdidaModel {
         $where  = "WHERE p.veterinaria_id = $veterinaria_id";
         $result = $this->db->query(
             "SELECT
-                COUNT(DISTINCT p.id)                                             AS total_perdidas,
-                COALESCE(SUM(d.cantidad), 0)                                     AS total_unidades,
+                COUNT(p.id)                                                      AS total_perdidas,
+                COALESCE(SUM(d.unidades), 0)                                     AS total_unidades,
                 COALESCE(SUM(p.total), 0)                                        AS valor_total,
                 COALESCE(SUM(CASE WHEN MONTH(p.created_at) = MONTH(NOW())
                                    AND YEAR(p.created_at)  = YEAR(NOW())
                               THEN p.total ELSE 0 END), 0)                       AS valor_mes
              FROM perdidas p
-             LEFT JOIN perdida_detalles d ON d.perdida_id = p.id
+             LEFT JOIN (SELECT perdida_id, SUM(cantidad) AS unidades FROM perdida_detalles GROUP BY perdida_id) d ON d.perdida_id = p.id
              $where"
         );
         return $result ? ($result->fetch_assoc() ?? []) : [];
@@ -105,15 +109,15 @@ class PerdidaModel {
     public function getResumenReporte(int $veterinaria_id, string $desde, string $hasta): array {
         $stmt = $this->db->prepare(
             "SELECT
-                COUNT(DISTINCT p.id)                                                        AS total_perdidas,
-                COALESCE(SUM(d.cantidad), 0)                                                AS total_unidades,
+                COUNT(p.id)                                                                 AS total_perdidas,
+                COALESCE(SUM(d.unidades), 0)                                                AS total_unidades,
                 COALESCE(SUM(p.total), 0)                                                   AS valor_total,
                 SUM(CASE WHEN p.motivo = 'perdida'     THEN 1 ELSE 0 END)                  AS por_perdida,
                 SUM(CASE WHEN p.motivo = 'vencimiento' THEN 1 ELSE 0 END)                  AS por_vencimiento,
                 SUM(CASE WHEN p.motivo = 'a_bodega'    THEN 1 ELSE 0 END)                  AS por_bodega,
                 SUM(CASE WHEN p.motivo = 'propietario' THEN 1 ELSE 0 END)                  AS por_propietario
              FROM perdidas p
-             LEFT JOIN perdida_detalles d ON d.perdida_id = p.id
+             LEFT JOIN (SELECT perdida_id, SUM(cantidad) AS unidades FROM perdida_detalles GROUP BY perdida_id) d ON d.perdida_id = p.id
              WHERE p.veterinaria_id = ?
                AND DATE(p.created_at) BETWEEN ? AND ?"
         );
@@ -156,20 +160,21 @@ class PerdidaModel {
 
     public function validarStock(array $lineas, int $veterinaria_id, int $excluirPerdidaId = 0): array {
         $errores = [];
+        // El mismo producto en varias líneas se valida por la suma
+        $porProducto = [];
         foreach ($lineas as $l) {
-            $pid  = (int)$l['producto_id'];
-            $cant = (int)$l['cantidad'];
-
+            $pid = (int)$l['producto_id'];
+            $porProducto[$pid] = ($porProducto[$pid] ?? 0) + (int)$l['cantidad'];
+        }
+        foreach ($porProducto as $pid => $cant) {
             // En edición: el stock de las líneas originales ya fue descontado, sumarlo al disponible
             $cantidadOriginal = 0;
             if ($excluirPerdidaId > 0) {
                 $r = $this->db->query(
-                    "SELECT cantidad FROM perdida_detalles
+                    "SELECT COALESCE(SUM(cantidad), 0) AS c FROM perdida_detalles
                      WHERE perdida_id = $excluirPerdidaId AND producto_id = $pid"
                 );
-                if ($r && $row = $r->fetch_assoc()) {
-                    $cantidadOriginal = (int)$row['cantidad'];
-                }
+                $cantidadOriginal = (int)($r->fetch_assoc()['c'] ?? 0);
             }
 
             $r = $this->db->query(
@@ -179,8 +184,11 @@ class PerdidaModel {
                      AND inv.veterinaria_id = $veterinaria_id
                  WHERE pr.id = $pid"
             );
-            if (!$r) continue;
             $prod = $r->fetch_assoc();
+            if (!$prod) {
+                $errores[] = "Producto $pid no existe.";
+                continue;
+            }
             $disp = (int)$prod['stock'] + $cantidadOriginal;
 
             if ($cant <= 0) {
@@ -195,141 +203,128 @@ class PerdidaModel {
     }
 
     // ── ESCRITURA ─────────────────────────────────────────
+    // Todo cambio de existencias pasa por Inventario: transacción, bloqueo, sin negativos e historial.
 
-    /** Motivo del último fallo por stock (vacío si no fue por stock) */
+    /** Motivo del último fallo cuando se puede explicar al usuario */
     public string $error = '';
 
-    /**
-     * Resta stock SIN permitir que quede negativo ni ocultar el faltante: el UPDATE solo se aplica si alcanza.
-     * Si no alcanza lanza una excepción (la transacción completa se revierte). Antes se usaba GREATEST(0, …),
-     * que dejaba el stock en 0 en vez de fallar y, al volver a sumar, inflaba el inventario.
-     */
-    private function decrementarStock(int $veterinaria_id, int $producto_id, int $cantidad): void {
-        $upd = $this->db->prepare(
-            'UPDATE inventario SET stock = stock - ? WHERE veterinaria_id = ? AND producto_id = ? AND stock >= ?'
-        );
-        $upd->bind_param('iiii', $cantidad, $veterinaria_id, $producto_id, $cantidad);
-        $upd->execute();
-        $afectadas = $upd->affected_rows;
-        $upd->close();
-        if ($afectadas !== 1) {
-            $r = $this->db->query("SELECT nombre FROM productos WHERE id = $producto_id");
-            $nombre = $r ? ($r->fetch_row()[0] ?? "producto $producto_id") : "producto $producto_id";
-            $r = $this->db->query("SELECT stock FROM inventario WHERE veterinaria_id = $veterinaria_id AND producto_id = $producto_id");
-            $disp = $r ? (int)($r->fetch_row()[0] ?? 0) : 0;
-            throw new RuntimeException("«{$nombre}»: stock insuficiente (se necesitan {$cantidad}, hay {$disp}). Parte de esas unidades ya se vendió o salió del inventario.");
-        }
+    /** true si la última operación llegó repetida (doble clic o reintento) y no se volvió a aplicar */
+    public bool $repetida = false;
+
+    /** Pérdida ya creada con esta clave de operación, o null */
+    public function yaRegistrada(string $clave): ?int {
+        return $this->inv->documentoDe($clave);
     }
 
-    private function incrementarStock(int $veterinaria_id, int $producto_id, int $cantidad): void {
-        $this->db->query(
-            "INSERT INTO inventario (veterinaria_id, producto_id, stock)
-             VALUES ($veterinaria_id, $producto_id, $cantidad)
-             ON DUPLICATE KEY UPDATE stock = stock + $cantidad"
+    private function insertarLineas(int $perdida_id, array $lineas): void {
+        $ins = $this->db->prepare(
+            'INSERT INTO perdida_detalles (perdida_id, producto_id, cantidad, precio_unitario) VALUES (?, ?, ?, ?)'
         );
+        foreach ($lineas as $l) {
+            $pid  = (int)$l['producto_id'];
+            $cant = (int)$l['cantidad'];
+            $prec = (float)$l['precio_unitario'];
+            $ins->bind_param('iiid', $perdida_id, $pid, $cant, $prec);
+            $ins->execute();
+        }
+        $ins->close();
+    }
+
+    /** Bloquea la pérdida: dos ediciones o eliminaciones a la vez no devuelven el stock dos veces */
+    private function bloquearPerdida(int $id): ?array {
+        $r = $this->db->query("SELECT veterinaria_id FROM perdidas WHERE id = $id FOR UPDATE");
+        return $r->fetch_assoc() ?: null;
+    }
+
+    private function unidadesDePerdida(int $id): array {
+        $res = [];
+        $r = $this->db->query("SELECT producto_id, cantidad FROM perdida_detalles WHERE perdida_id = $id");
+        foreach ($r->fetch_all(MYSQLI_ASSOC) as $d) {
+            $res[(int)$d['producto_id']] = ($res[(int)$d['producto_id']] ?? 0) + (int)$d['cantidad'];
+        }
+        return $res;
     }
 
     public function crear(array $cabecera, array $lineas): bool {
         $this->error = '';
-        $this->db->begin_transaction();
+        $this->repetida = false;
+        $clave = (string)($cabecera['clave_op'] ?? '');
         try {
-            $stmt = $this->db->prepare(
-                'INSERT INTO perdidas (veterinaria_id, motivo, responsable, notas, total, usuario_id)
-                 VALUES (?, ?, ?, ?, ?, ?)'
-            );
-            $stmt->bind_param('isssdi',
-                $cabecera['veterinaria_id'], $cabecera['motivo'],
-                $cabecera['responsable'],    $cabecera['notas'],
-                $cabecera['total'],          $cabecera['usuario_id']
-            );
-            $stmt->execute();
-            $perdida_id = (int)$this->db->insert_id;
-            $stmt->close();
+            $this->inv->transaccion(function () use ($cabecera, $lineas, $clave) {
+                $unidades = Inventario::unidades($lineas);
+                $this->inv->bloquearProductos(array_keys($unidades));
+                $stmt = $this->db->prepare(
+                    'INSERT INTO perdidas (veterinaria_id, motivo, responsable, notas, total, usuario_id)
+                     VALUES (?, ?, ?, ?, ?, ?)'
+                );
+                $stmt->bind_param('isssdi',
+                    $cabecera['veterinaria_id'], $cabecera['motivo'],
+                    $cabecera['responsable'],    $cabecera['notas'],
+                    $cabecera['total'],          $cabecera['usuario_id']
+                );
+                $stmt->execute();
+                $perdida_id = (int)$this->db->insert_id;
+                $stmt->close();
 
-            $ins = $this->db->prepare(
-                'INSERT INTO perdida_detalles (perdida_id, producto_id, cantidad, precio_unitario)
-                 VALUES (?, ?, ?, ?)'
-            );
-            foreach ($lineas as $l) {
-                $pid  = (int)$l['producto_id'];
-                $cant = (int)$l['cantidad'];
-                $prec = (float)$l['precio_unitario'];
-                $ins->bind_param('iiid', $perdida_id, $pid, $cant, $prec);
-                $ins->execute();
-                $this->decrementarStock($cabecera['veterinaria_id'], $pid, $cant);
-            }
-            $ins->close();
-
-            $this->db->commit();
+                $this->insertarLineas($perdida_id, $lineas);
+                $this->inv->mover((int)$cabecera['veterinaria_id'], Inventario::salidas($unidades), 'perdida', 'perdida', $perdida_id);
+                $this->inv->anotarDocumento($clave, $perdida_id);
+                return true;
+            }, $clave);
+            return true;
+        } catch (OperacionRepetida $e) {
+            $this->repetida = true;
             return true;
         } catch (Exception $e) {
-            $this->db->rollback();
-            $this->error = ($e instanceof RuntimeException && !($e instanceof mysqli_sql_exception)) ? $e->getMessage() : '';
+            $this->error = Inventario::motivo($e);
             return false;
         }
     }
 
     public function actualizar(int $id, array $cabecera, array $lineas): bool {
         $this->error = '';
-        $this->db->begin_transaction();
         try {
-            $r   = $this->db->query("SELECT veterinaria_id FROM perdidas WHERE id = $id");
-            $vet = (int)($r->fetch_assoc()['veterinaria_id'] ?? 0);
+            return (bool)$this->inv->transaccion(function () use ($id, $cabecera, $lineas) {
+                $perdida = $this->bloquearPerdida($id);
+                if (!$perdida) throw new MovimientoInvalido('La pérdida ya no existe.');
+                $nuevas = Inventario::unidades($lineas);
+                $antes  = $this->unidadesDePerdida($id);
+                $this->inv->bloquearProductos(array_keys($nuevas + $antes));
 
-            // Restaurar stock de las líneas anteriores
-            foreach ($this->getDetalles($id) as $d) {
-                $this->incrementarStock($vet, $d['producto_id'], $d['cantidad']);
-            }
+                $this->db->query("DELETE FROM perdida_detalles WHERE perdida_id = $id");
+                $upd = $this->db->prepare('UPDATE perdidas SET motivo=?, responsable=?, notas=?, total=? WHERE id=?');
+                $upd->bind_param('sssdi',
+                    $cabecera['motivo'], $cabecera['responsable'],
+                    $cabecera['notas'],  $cabecera['total'], $id
+                );
+                $upd->execute();
+                $upd->close();
+                $this->insertarLineas($id, $lineas);
 
-            $del = $this->db->prepare('DELETE FROM perdida_detalles WHERE perdida_id = ?');
-            $del->bind_param('i', $id);
-            $del->execute();
-            $del->close();
-
-            $upd = $this->db->prepare(
-                'UPDATE perdidas SET motivo=?, responsable=?, notas=?, total=? WHERE id=?'
-            );
-            $upd->bind_param('sssdi',
-                $cabecera['motivo'], $cabecera['responsable'],
-                $cabecera['notas'],  $cabecera['total'], $id
-            );
-            $upd->execute();
-            $upd->close();
-
-            $ins = $this->db->prepare(
-                'INSERT INTO perdida_detalles (perdida_id, producto_id, cantidad, precio_unitario) VALUES (?,?,?,?)'
-            );
-            foreach ($lineas as $l) {
-                $pid  = (int)$l['producto_id'];
-                $cant = (int)$l['cantidad'];
-                $prec = (float)$l['precio_unitario'];
-                $ins->bind_param('iiid', $id, $pid, $cant, $prec);
-                $ins->execute();
-                $this->decrementarStock($vet, $pid, $cant);
-            }
-            $ins->close();
-
-            $this->db->commit();
-            return true;
+                // Lo que se quita de la pérdida vuelve al stock; lo que se agrega sale
+                $this->inv->mover((int)$perdida['veterinaria_id'], Inventario::diferencia($nuevas, $antes), 'perdida_editada', 'perdida', $id);
+                return true;
+            });
         } catch (Exception $e) {
-            $this->db->rollback();
-            $this->error = ($e instanceof RuntimeException && !($e instanceof mysqli_sql_exception)) ? $e->getMessage() : '';
+            $this->error = Inventario::motivo($e);
             return false;
         }
     }
 
     public function eliminar(int $id): bool {
-        $r   = $this->db->query("SELECT veterinaria_id FROM perdidas WHERE id = $id");
-        $vet = (int)($r->fetch_assoc()['veterinaria_id'] ?? 0);
-
-        foreach ($this->getDetalles($id) as $d) {
-            $this->incrementarStock($vet, $d['producto_id'], $d['cantidad']);
+        $this->error = '';
+        try {
+            return (bool)$this->inv->transaccion(function () use ($id) {
+                $perdida = $this->bloquearPerdida($id);
+                if (!$perdida) return false;
+                $unidades = $this->unidadesDePerdida($id);
+                if ($unidades) $this->inv->mover((int)$perdida['veterinaria_id'], $unidades, 'perdida_eliminada', 'perdida', $id);
+                $this->db->query("DELETE FROM perdidas WHERE id = $id");
+                return true;
+            });
+        } catch (Exception $e) {
+            $this->error = Inventario::motivo($e);
+            return false;
         }
-
-        $stmt = $this->db->prepare('DELETE FROM perdidas WHERE id = ?');
-        $stmt->bind_param('i', $id);
-        $ok = $stmt->execute();
-        $stmt->close();
-        return $ok;
     }
 }

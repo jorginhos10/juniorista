@@ -345,11 +345,12 @@ class AlmacenController {
         }
 
         $ingresoModel = new IngresoModel();
-        $ok = $ingresoModel->transferir($origen_id, $destino_id, $lineas, (int)($_SESSION['usuario_id'] ?? 0));
+        $ok = $ingresoModel->transferir($origen_id, $destino_id, $lineas, (int)($_SESSION['usuario_id'] ?? 0),
+            Seguridad::claveOperacion('almacen/transferir'));
 
         $_SESSION[$ok ? 'flash_success' : 'flash_error'] = $ok
-            ? 'Stock transferido correctamente.'
-            : 'Error al transferir: stock insuficiente o datos inválidos.';
+            ? ($ingresoModel->repetida ? 'Ese traslado ya estaba registrado: no se volvió a mover el stock.' : 'Stock transferido correctamente.')
+            : 'No se hizo el traslado. ' . ($ingresoModel->error !== '' ? $ingresoModel->error : 'Revisa los productos y la sucursal de destino.');
 
         $this->redirect('almacen');
     }

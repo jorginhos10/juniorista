@@ -1,13 +1,16 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/models/Inventario.php';
 
 class IngresoModel {
 
     private mysqli $db;
+    private Inventario $inv;
 
     public function __construct() {
         $this->db = Database::getInstance()->getConnection();
+        $this->inv = new Inventario();
         $this->asegurarColumnasLote();
     }
 
@@ -120,7 +123,7 @@ class IngresoModel {
         $result = $this->db->query(
             "SELECT
                 COUNT(DISTINCT i.id)                                             AS total_ingresos,
-                COALESCE(SUM(d.cantidad), 0)                                     AS total_unidades,
+                COALESCE(SUM(CASE WHEN COALESCE(i.tipo, '') = 'transferencia_salida' THEN 0 ELSE d.cantidad END), 0) AS total_unidades,
                 COALESCE(SUM(CASE WHEN COALESCE(i.tipo, '') = 'transferencia_salida' THEN 0 ELSE d.cantidad * COALESCE(NULLIF(d.precio_venta, 0), p.precio_venta, 0) END), 0) AS valor_total,
                 COALESCE(SUM(CASE WHEN COALESCE(i.tipo, '') <> 'transferencia_salida' AND MONTH(i.created_at) = MONTH(NOW())
                                    AND YEAR(i.created_at)  = YEAR(NOW())
@@ -163,109 +166,92 @@ class IngresoModel {
     }
 
     // ── ESCRITURA ─────────────────────────────────────────
+    // Todo cambio de existencias pasa por Inventario: transacción, bloqueo, sin negativos e historial.
 
-    private function upsertStock(int $veterinaria_id, int $producto_id, int $cantidad): void {
-        $this->db->query(
-            "INSERT INTO inventario (veterinaria_id, producto_id, stock)
-             VALUES ($veterinaria_id, $producto_id, $cantidad)
-             ON DUPLICATE KEY UPDATE stock = stock + $cantidad"
-        );
-    }
-
-    /** Motivo del último fallo por stock (vacío si no fue por stock) */
+    /** Motivo del último fallo cuando se puede explicar al usuario */
     public string $error = '';
 
-    /**
-     * Resta stock SIN permitir que quede negativo ni ocultar el faltante: el UPDATE solo se aplica si alcanza.
-     * Si no alcanza lanza una excepción (la transacción completa se revierte). Antes se usaba GREATEST(0, …),
-     * que dejaba el stock en 0 en vez de fallar y, al volver a sumar, inflaba el inventario.
-     */
-    private function decrementarStock(int $veterinaria_id, int $producto_id, int $cantidad): void {
-        $upd = $this->db->prepare(
-            'UPDATE inventario SET stock = stock - ? WHERE veterinaria_id = ? AND producto_id = ? AND stock >= ?'
-        );
-        $upd->bind_param('iiii', $cantidad, $veterinaria_id, $producto_id, $cantidad);
-        $upd->execute();
-        $afectadas = $upd->affected_rows;
-        $upd->close();
-        if ($afectadas !== 1) {
-            $r = $this->db->query("SELECT nombre FROM productos WHERE id = $producto_id");
-            $nombre = $r ? ($r->fetch_row()[0] ?? "producto $producto_id") : "producto $producto_id";
-            $r = $this->db->query("SELECT stock FROM inventario WHERE veterinaria_id = $veterinaria_id AND producto_id = $producto_id");
-            $disp = $r ? (int)($r->fetch_row()[0] ?? 0) : 0;
-            throw new RuntimeException("«{$nombre}»: stock insuficiente (se necesitan {$cantidad}, hay {$disp}). Parte de esas unidades ya se vendió o salió del inventario.");
-        }
+    /** true si la última operación llegó repetida (doble clic o reintento) y no se volvió a aplicar */
+    public bool $repetida = false;
+
+    /** Ingreso ya creado con esta clave de operación, o null */
+    public function yaRegistrado(string $clave): ?int {
+        return $this->inv->documentoDe($clave);
     }
 
-    public function transferir(int $origen_id, int $destino_id, array $lineas, int $usuario_id): bool {
+    /**
+     * Traslado entre sucursales: un documento de salida en el origen y uno de entrada en el destino,
+     * con su movimiento de inventario en cada una, todo en la misma transacción.
+     */
+    public function transferir(int $origen_id, int $destino_id, array $lineas, int $usuario_id, string $clave = ''): bool {
         $this->error = '';
-        if (empty($lineas) || $origen_id === $destino_id) return false;
-
-        $this->db->begin_transaction();
+        $this->repetida = false;
         try {
-            $total = array_sum(array_column($lineas, 'subtotal'));
+            $this->inv->transaccion(function () use ($origen_id, $destino_id, $lineas, $usuario_id, $clave) {
+                if ($origen_id === $destino_id) throw new MovimientoInvalido('La sucursal destino debe ser diferente a la de origen.');
+                $r = $this->db->query("SELECT COUNT(*) FROM veterinarias WHERE activo = 1 AND id IN ($origen_id, $destino_id)");
+                if ((int)$r->fetch_row()[0] !== 2) throw new MovimientoInvalido('La sucursal de origen o de destino no está activa.');
+                $unidades = Inventario::unidades($lineas);
+                $total    = (float)array_sum(array_column($lineas, 'subtotal'));
+                $this->inv->bloquearProductos(array_keys($unidades));
 
-            // Validar stock suficiente en origen
-            foreach ($lineas as $l) {
-                $pid  = (int)$l['producto_id'];
-                $cant = (int)$l['cantidad'];
-                $r = $this->db->query(
-                    "SELECT COALESCE(stock,0) AS stock FROM inventario
-                     WHERE veterinaria_id = $origen_id AND producto_id = $pid"
+                // Ingreso de SALIDA en sucursal origen
+                $stmtS = $this->db->prepare(
+                    'INSERT INTO ingresos (veterinaria_id, proveedor, notas, total, usuario_id, tipo)
+                     VALUES (?, NULL, ?, ?, ?, "transferencia_salida")'
                 );
-                $stockDisp = $r ? (int)$r->fetch_assoc()['stock'] : 0;
-                if ($cant > $stockDisp) throw new Exception("Stock insuficiente");
-            }
+                $notaS = "Transferencia enviada a sucursal #$destino_id";
+                $stmtS->bind_param('isdi', $origen_id, $notaS, $total, $usuario_id);
+                $stmtS->execute();
+                $id_salida = (int)$this->db->insert_id;
+                $stmtS->close();
 
-            // Ingreso de SALIDA en sucursal origen
-            $stmtS = $this->db->prepare(
-                'INSERT INTO ingresos (veterinaria_id, proveedor, notas, total, usuario_id, tipo)
-                 VALUES (?, NULL, ?, ?, ?, "transferencia_salida")'
-            );
-            $notaS = "Transferencia enviada a sucursal #$destino_id";
-            $stmtS->bind_param('isdi', $origen_id, $notaS, $total, $usuario_id);
-            $stmtS->execute();
-            $id_salida = (int)$this->db->insert_id;
-            $stmtS->close();
+                // Ingreso de ENTRADA en sucursal destino
+                $stmtE = $this->db->prepare(
+                    'INSERT INTO ingresos (veterinaria_id, proveedor, notas, total, usuario_id, tipo, transferencia_ref)
+                     VALUES (?, NULL, ?, ?, ?, "transferencia_entrada", ?)'
+                );
+                $notaE = "Transferencia recibida desde sucursal #$origen_id";
+                $stmtE->bind_param('isdii', $destino_id, $notaE, $total, $usuario_id, $id_salida);
+                $stmtE->execute();
+                $id_entrada = (int)$this->db->insert_id;
+                $stmtE->close();
 
-            // Ingreso de ENTRADA en sucursal destino
-            $stmtE = $this->db->prepare(
-                'INSERT INTO ingresos (veterinaria_id, proveedor, notas, total, usuario_id, tipo, transferencia_ref)
-                 VALUES (?, NULL, ?, ?, ?, "transferencia_entrada", ?)'
-            );
-            $notaE = "Transferencia recibida desde sucursal #$origen_id";
-            $stmtE->bind_param('isdii', $destino_id, $notaE, $total, $usuario_id, $id_salida);
-            $stmtE->execute();
-            $id_entrada = (int)$this->db->insert_id;
-            $stmtE->close();
+                // Actualizar ref cruzada en el registro de salida
+                $this->db->query("UPDATE ingresos SET transferencia_ref = $id_entrada WHERE id = $id_salida");
 
-            // Actualizar ref cruzada en el registro de salida
-            $this->db->query("UPDATE ingresos SET transferencia_ref = $id_entrada WHERE id = $id_salida");
+                $ins = $this->db->prepare(
+                    'INSERT INTO ingreso_detalles (ingreso_id, producto_id, cantidad, precio_unitario) VALUES (?,?,?,?)'
+                );
+                foreach ($lineas as $l) {
+                    $pid  = (int)$l['producto_id'];
+                    $cant = (int)$l['cantidad'];
+                    $prec = (float)$l['precio_unitario'];
+                    $ins->bind_param('iiid', $id_salida, $pid, $cant, $prec);
+                    $ins->execute();
+                    $ins->bind_param('iiid', $id_entrada, $pid, $cant, $prec);
+                    $ins->execute();
+                }
+                $ins->close();
 
-            // Detalles + movimientos de stock
-            $ins = $this->db->prepare(
-                'INSERT INTO ingreso_detalles (ingreso_id, producto_id, cantidad, precio_unitario) VALUES (?,?,?,?)'
-            );
-            foreach ($lineas as $l) {
-                $pid  = (int)$l['producto_id'];
-                $cant = (int)$l['cantidad'];
-                $prec = (float)$l['precio_unitario'];
-
-                $ins->bind_param('iiid', $id_salida, $pid, $cant, $prec);
-                $ins->execute();
-                $ins->bind_param('iiid', $id_entrada, $pid, $cant, $prec);
-                $ins->execute();
-
-                $this->decrementarStock($origen_id, $pid, $cant);
-                $this->upsertStock($destino_id, $pid, $cant);
-            }
-            $ins->close();
-
-            $this->db->commit();
+                // Los bloqueos se toman siempre en orden de sucursal: dos traslados cruzados no se traban
+                $cambios = [
+                    $origen_id  => [Inventario::salidas($unidades), 'traslado_salida', $id_salida],
+                    $destino_id => [$unidades, 'traslado_entrada', $id_entrada],
+                ];
+                ksort($cambios);
+                foreach ($cambios as $vet => [$delta, $tipo, $doc]) {
+                    $this->inv->mover($vet, $delta, $tipo, 'ingreso', $doc);
+                }
+                $this->inv->anotarDocumento($clave, $id_salida);
+                return true;
+            }, $clave);
+            return true;
+        } catch (OperacionRepetida $e) {
+            $this->repetida = true;
             return true;
         } catch (Exception $e) {
-            $this->db->rollback();
-            $this->error = ($e instanceof RuntimeException && !($e instanceof mysqli_sql_exception)) ? $e->getMessage() : '';
+            $this->error = Inventario::motivo($e);
             return false;
         }
     }
@@ -345,161 +331,156 @@ class IngresoModel {
         $stmt->close();
     }
 
+    private function insertarLineas(int $ingreso_id, array $lineas): void {
+        $ins = $this->db->prepare(
+            'INSERT INTO ingreso_detalles (ingreso_id, producto_id, cantidad, precio_unitario, precio_venta, lote, fecha_vencimiento)
+             VALUES (?, ?, ?, ?, ?, ?, ?)'
+        );
+        foreach ($lineas as $l) {
+            $pid  = (int)$l['producto_id'];
+            $cant = (int)$l['cantidad'];
+            $prec = (float)$l['precio_unitario'];
+            $lote = $l['lote'] ?? null;
+            $vence = $l['fecha_vencimiento'] ?? null;
+            $venta = isset($l['precio_venta']) && $l['precio_venta'] > 0 ? (float)$l['precio_venta'] : null;
+            $ins->bind_param('iiiddss', $ingreso_id, $pid, $cant, $prec, $venta, $lote, $vence);
+            $ins->execute();
+        }
+        $ins->close();
+    }
+
+    /** Ingreso por compra bloqueado hasta el fin de la transacción. Los traslados no se editan ni se eliminan. */
+    private function bloquearCompra(int $id): array {
+        $r = $this->db->query("SELECT veterinaria_id, tipo FROM ingresos WHERE id = $id FOR UPDATE");
+        $fila = $r->fetch_assoc();
+        if (!$fila) throw new MovimientoInvalido('El ingreso ya no existe.');
+        if ($fila['tipo'] !== 'compra') {
+            throw new MovimientoInvalido('Un traslado no se edita ni se elimina: para devolver mercancía haz un traslado en sentido contrario.');
+        }
+        return $fila;
+    }
+
+    /** Líneas actuales del ingreso (la cabecera ya está bloqueada: nadie más las puede cambiar) */
+    private function lineasActuales(int $id): array {
+        return $this->db->query(
+            "SELECT producto_id, cantidad, precio_unitario, precio_venta FROM ingreso_detalles WHERE ingreso_id = $id ORDER BY id"
+        )->fetch_all(MYSQLI_ASSOC);
+    }
+
     public function crear(array $cabecera, array $lineas): bool {
-        $this->db->begin_transaction();
+        $this->error = '';
+        $this->repetida = false;
+        $clave = (string)($cabecera['clave_op'] ?? '');
         try {
-            $stmt = $this->db->prepare(
-                'INSERT INTO ingresos (veterinaria_id, proveedor, notas, total, usuario_id, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)'
-            );
-            $creado = $cabecera['created_at'] ?? date('Y-m-d H:i:s');
-            $stmt->bind_param('issdis',
-                $cabecera['veterinaria_id'], $cabecera['proveedor'],
-                $cabecera['notas'],          $cabecera['total'],
-                $cabecera['usuario_id'],     $creado
-            );
-            $stmt->execute();
-            $ingreso_id = (int)$this->db->insert_id;
-            $stmt->close();
+            $this->inv->transaccion(function () use ($cabecera, $lineas, $clave) {
+                $unidades = Inventario::unidades($lineas);
+                $this->inv->bloquearProductos(array_keys($unidades), true);
+                $stmt = $this->db->prepare(
+                    'INSERT INTO ingresos (veterinaria_id, proveedor, notas, total, usuario_id, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?)'
+                );
+                $creado = $cabecera['created_at'] ?? date('Y-m-d H:i:s');
+                $stmt->bind_param('issdis',
+                    $cabecera['veterinaria_id'], $cabecera['proveedor'],
+                    $cabecera['notas'],          $cabecera['total'],
+                    $cabecera['usuario_id'],     $creado
+                );
+                $stmt->execute();
+                $ingreso_id = (int)$this->db->insert_id;
+                $stmt->close();
 
-            $ins = $this->db->prepare(
-                'INSERT INTO ingreso_detalles (ingreso_id, producto_id, cantidad, precio_unitario, precio_venta, lote, fecha_vencimiento)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)'
-            );
-            foreach ($lineas as $l) {
-                $pid  = (int)$l['producto_id'];
-                $cant = (int)$l['cantidad'];
-                $prec = (float)$l['precio_unitario'];
-                $lote = $l['lote'] ?? null;
-                $vence = $l['fecha_vencimiento'] ?? null;
-                $venta = isset($l['precio_venta']) && $l['precio_venta'] > 0 ? (float)$l['precio_venta'] : null;
-                $ins->bind_param('iiiddss', $ingreso_id, $pid, $cant, $prec, $venta, $lote, $vence);
-                $ins->execute();
-                $this->upsertStock($cabecera['veterinaria_id'], $pid, $cant);
-            }
-            $ins->close();
-            $this->aplicarPrecioLineas($lineas);
-            $this->aplicarPrecioVenta($lineas);
-
-            $this->db->commit();
+                $this->insertarLineas($ingreso_id, $lineas);
+                $this->inv->mover((int)$cabecera['veterinaria_id'], $unidades, 'ingreso', 'ingreso', $ingreso_id);
+                $this->aplicarPrecioLineas($lineas);
+                $this->aplicarPrecioVenta($lineas);
+                $this->inv->anotarDocumento($clave, $ingreso_id);
+                return true;
+            }, $clave);
+            return true;
+        } catch (OperacionRepetida $e) {
+            $this->repetida = true;
             return true;
         } catch (Exception $e) {
-            $this->db->rollback();
+            $this->error = Inventario::motivo($e);
             return false;
         }
     }
 
     public function actualizar(int $id, array $cabecera, array $lineas): bool {
         $this->error = '';
-        $this->db->begin_transaction();
         try {
-            // Obtener veterinaria_id del ingreso original
-            $r   = $this->db->query("SELECT veterinaria_id FROM ingresos WHERE id = $id");
-            $vet = (int)$r->fetch_assoc()['veterinaria_id'];
+            return (bool)$this->inv->transaccion(function () use ($id, $cabecera, $lineas) {
+                $vet    = (int)$this->bloquearCompra($id)['veterinaria_id'];
+                $nuevas = Inventario::unidades($lineas);
 
-            // Revertir stock de líneas anteriores
-            $afectados = [];
-            $precioAnterior = [];   // producto => precio que tenía en este ingreso antes de editarlo
-            $ventaAnterior  = [];   // producto => precio de venta que tenía en este ingreso
-            // El stock se ajusta solo por la DIFERENCIA entre lo anterior y lo nuevo de cada producto (no se resta todo
-            // y se vuelve a sumar): así lo que ya se vendió de este ingreso no se "recupera" por error.
-            $cantAntes = [];
-            $cantAhora = [];
-            foreach ($this->getDetalles($id) as $d) {
-                $cantAntes[(int)$d['producto_id']] = ($cantAntes[(int)$d['producto_id']] ?? 0) + (int)$d['cantidad'];
-                $afectados[] = $d['producto_id'];
-                $precioAnterior[(int)$d['producto_id']] = (float)$d['precio_unitario'];
-                $ventaAnterior[(int)$d['producto_id']]  = (float)($d['precio_venta'] ?? 0);
-            }
+                $afectados = [];
+                $precioAnterior = [];   // producto => precio que tenía en este ingreso antes de editarlo
+                $ventaAnterior  = [];   // producto => precio de venta que tenía en este ingreso
+                $antes = [];
+                foreach ($this->lineasActuales($id) as $d) {
+                    $pid = (int)$d['producto_id'];
+                    $antes[$pid] = ($antes[$pid] ?? 0) + (int)$d['cantidad'];
+                    $afectados[] = $pid;
+                    $precioAnterior[$pid] = (float)$d['precio_unitario'];
+                    $ventaAnterior[$pid]  = (float)($d['precio_venta'] ?? 0);
+                }
+                $this->inv->bloquearProductos(array_keys($antes + $nuevas), true);
 
-            // Borrar líneas antiguas
-            $del = $this->db->prepare('DELETE FROM ingreso_detalles WHERE ingreso_id = ?');
-            $del->bind_param('i', $id);
-            $del->execute();
-            $del->close();
+                $this->db->query("DELETE FROM ingreso_detalles WHERE ingreso_id = $id");
+                $upd = $this->db->prepare('UPDATE ingresos SET proveedor=?, notas=?, total=? WHERE id=?');
+                $upd->bind_param('ssdi', $cabecera['proveedor'], $cabecera['notas'], $cabecera['total'], $id);
+                $upd->execute();
+                $upd->close();
+                $this->insertarLineas($id, $lineas);
 
-            // Actualizar cabecera
-            $upd = $this->db->prepare('UPDATE ingresos SET proveedor=?, notas=?, total=? WHERE id=?');
-            $upd->bind_param('ssdi', $cabecera['proveedor'], $cabecera['notas'], $cabecera['total'], $id);
-            $upd->execute();
-            $upd->close();
+                // El stock se ajusta solo por la DIFERENCIA entre lo anterior y lo nuevo de cada producto;
+                // si lo que se quita ya se vendió, falla y no cambia nada
+                $this->inv->mover($vet, Inventario::diferencia($antes, $nuevas), 'ingreso_editado', 'ingreso', $id);
 
-            // Insertar nuevas líneas y actualizar stock
-            $ins = $this->db->prepare(
-                'INSERT INTO ingreso_detalles (ingreso_id, producto_id, cantidad, precio_unitario, precio_venta, lote, fecha_vencimiento) VALUES (?,?,?,?,?,?,?)'
-            );
-            foreach ($lineas as $l) {
-                $pid  = (int)$l['producto_id'];
-                $cant = (int)$l['cantidad'];
-                $prec = (float)$l['precio_unitario'];
-                $lote = $l['lote'] ?? null;
-                $vence = $l['fecha_vencimiento'] ?? null;
-                $venta = isset($l['precio_venta']) && $l['precio_venta'] > 0 ? (float)$l['precio_venta'] : null;
-                $ins->bind_param('iiiddss', $id, $pid, $cant, $prec, $venta, $lote, $vence);
-                $ins->execute();
-                $cantAhora[$pid] = ($cantAhora[$pid] ?? 0) + $cant;
-            }
-            $ins->close();
-            $productos = array_unique(array_merge(array_keys($cantAntes), array_keys($cantAhora)));
-            sort($productos);
-            foreach ($productos as $pid) {
-                $neto = ($cantAhora[$pid] ?? 0) - ($cantAntes[$pid] ?? 0);
-                if ($neto > 0)      $this->upsertStock($vet, (int)$pid, $neto);
-                elseif ($neto < 0)  $this->decrementarStock($vet, (int)$pid, -$neto);   // falla si ya se vendió parte
-            }
-            // Productos que se quitaron de este ingreso: vuelven al precio del último ingreso que quede
-            $this->revertirPrecioSiVigente(array_diff($afectados, array_column($lineas, 'producto_id')), $precioAnterior);
-            // Solo se aplica el precio de las líneas que cambiaron: guardar un ingreso viejo sin tocar
-            // el precio no debe pisar un precio más reciente
-            $this->aplicarPrecioLineas(array_filter($lineas, function ($l) use ($precioAnterior) {
-                $pid = (int)$l['producto_id'];
-                return !isset($precioAnterior[$pid]) || abs($precioAnterior[$pid] - (float)$l['precio_unitario']) > 0.004;
-            }));
-            // Igual con el precio de venta: solo las líneas en las que se cambió
-            $this->aplicarPrecioVenta(array_filter($lineas, function ($l) use ($ventaAnterior) {
-                $pid = (int)$l['producto_id'];
-                return !isset($ventaAnterior[$pid]) || abs($ventaAnterior[$pid] - (float)($l['precio_venta'] ?? 0)) > 0.004;
-            }));
-
-            $this->db->commit();
-            return true;
+                // Productos que se quitaron de este ingreso: vuelven al precio del último ingreso que quede
+                $this->revertirPrecioSiVigente(array_diff($afectados, array_column($lineas, 'producto_id')), $precioAnterior);
+                // Solo se aplica el precio de las líneas que cambiaron: guardar un ingreso viejo sin tocar
+                // el precio no debe pisar un precio más reciente
+                $this->aplicarPrecioLineas(array_filter($lineas, function ($l) use ($precioAnterior) {
+                    $pid = (int)$l['producto_id'];
+                    return !isset($precioAnterior[$pid]) || abs($precioAnterior[$pid] - (float)$l['precio_unitario']) > 0.004;
+                }));
+                // Igual con el precio de venta: solo las líneas en las que se cambió
+                $this->aplicarPrecioVenta(array_filter($lineas, function ($l) use ($ventaAnterior) {
+                    $pid = (int)$l['producto_id'];
+                    return !isset($ventaAnterior[$pid]) || abs($ventaAnterior[$pid] - (float)($l['precio_venta'] ?? 0)) > 0.004;
+                }));
+                return true;
+            });
         } catch (Exception $e) {
-            $this->db->rollback();
-            $this->error = ($e instanceof RuntimeException && !($e instanceof mysqli_sql_exception)) ? $e->getMessage() : '';
+            $this->error = Inventario::motivo($e);
             return false;
         }
     }
 
     public function eliminar(int $id): bool {
         $this->error = '';
-        $this->db->begin_transaction();
         try {
-            $r   = $this->db->query("SELECT veterinaria_id FROM ingresos WHERE id = $id FOR UPDATE");
-            $vet = (int)($r->fetch_assoc()['veterinaria_id'] ?? 0);
-
-            $afectados = [];
-            $precioAnterior = [];
-            foreach ($this->getDetalles($id) as $d) {
-                $this->decrementarStock($vet, (int)$d['producto_id'], (int)$d['cantidad']);   // falla si ya se vendió parte
-                $afectados[] = $d['producto_id'];
-                $precioAnterior[(int)$d['producto_id']] = (float)$d['precio_unitario'];
-            }
-
-            $stmt = $this->db->prepare('DELETE FROM ingresos WHERE id = ?');
-            $stmt->bind_param('i', $id);
-            $ok = $stmt->execute();
-            $stmt->close();
-            if (!$ok) {
-                $this->db->rollback();
-                return false;
-            }
-            $this->db->commit();
-            // Si el precio vigente era el de este ingreso, vuelve al del ingreso anterior que quede
-            $this->revertirPrecioSiVigente($afectados, $precioAnterior);
-            return true;
+            return (bool)$this->inv->transaccion(function () use ($id) {
+                $vet = (int)$this->bloquearCompra($id)['veterinaria_id'];
+                $antes = [];
+                $precioAnterior = [];
+                foreach ($this->lineasActuales($id) as $d) {
+                    $pid = (int)$d['producto_id'];
+                    $antes[$pid] = ($antes[$pid] ?? 0) + (int)$d['cantidad'];
+                    $precioAnterior[$pid] = (float)$d['precio_unitario'];
+                }
+                $this->inv->bloquearProductos(array_keys($antes), true);
+                if ($antes) {   // falla si ya se vendió parte
+                    $this->inv->mover($vet, Inventario::salidas($antes), 'ingreso_eliminado', 'ingreso', $id);
+                }
+                $this->db->query("DELETE FROM ingresos WHERE id = $id");
+                // Si el precio vigente era el de este ingreso, vuelve al del ingreso anterior que quede
+                $this->revertirPrecioSiVigente(array_keys($antes), $precioAnterior);
+                return true;
+            });
         } catch (Exception $e) {
-            $this->db->rollback();
-            $this->error = ($e instanceof RuntimeException && !($e instanceof mysqli_sql_exception)) ? $e->getMessage() : '';
+            $this->error = Inventario::motivo($e);
             return false;
         }
     }

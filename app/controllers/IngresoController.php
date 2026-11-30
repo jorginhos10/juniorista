@@ -64,7 +64,7 @@ class IngresoController {
         foreach ($ids as $i => $pid) {
             $pid   = (int)$pid;
             $cant  = (int)($cantidades[$i] ?? 0);
-            $precio = (float)($precios[$i] ?? 0);
+            $precio = max(0.0, (float)($precios[$i] ?? 0));
 
             if ($pid > 0 && $cant > 0) {
                 $lineas[] = [
@@ -94,13 +94,16 @@ class IngresoController {
             'total'          => $total,
             'usuario_id'     => (int)($_SESSION['usuario_id'] ?? 0),
             'created_at'     => self::fechaIngreso($_POST['fecha'] ?? ''),
+            'clave_op'       => Seguridad::claveOperacion('ingresos/registrar'),
         ];
 
         if ($this->model->crear($cabecera, $lineas)) {
             $n = count($lineas);
-            $_SESSION['flash_success'] = "Ingreso registrado con $n producto(s). Stock actualizado.";
+            $_SESSION['flash_success'] = $this->model->repetida
+                ? 'Ese ingreso ya estaba registrado: no se volvió a sumar el stock.'
+                : "Ingreso registrado con $n producto(s). Stock actualizado.";
         } else {
-            $_SESSION['flash_error'] = 'Error al registrar el ingreso.';
+            $_SESSION['flash_error'] = $this->model->error !== '' ? 'No se registró el ingreso. ' . $this->model->error : 'Error al registrar el ingreso.';
         }
 
         $this->redirect('ingresos' . $vetQuery);
@@ -133,7 +136,7 @@ class IngresoController {
         foreach ($ids as $i => $pid) {
             $pid  = (int)$pid;
             $cant = (int)($cantidades[$i] ?? 0);
-            $prec = (float)($precios[$i]  ?? 0);
+            $prec = max(0.0, (float)($precios[$i] ?? 0));
             if ($pid > 0 && $cant > 0) {
                 $lineas[] = ['producto_id' => $pid, 'cantidad' => $cant, 'precio_unitario' => $prec,
                              'precio_venta' => max(0, round((float)($ventas[$i] ?? 0), 2))]

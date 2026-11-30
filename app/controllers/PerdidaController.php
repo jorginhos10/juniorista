@@ -65,6 +65,12 @@ class PerdidaController {
             'usuario_id'     => (int)($_SESSION['usuario_id'] ?? 0),
         ];
 
+        $cabecera['clave_op'] = Seguridad::claveOperacion('perdidas/registrar');
+        if ($this->model->yaRegistrada($cabecera['clave_op']) !== null) {
+            $_SESSION['flash_success'] = 'Esa pérdida ya estaba registrada: no se volvió a descontar el stock.';
+            $this->redirect('perdidas' . $vetQuery);
+        }
+
         $errores = $this->model->validarStock($lineas['items'], $veterinaria_id);
         if (!empty($errores)) {
             $_SESSION['flash_error'] = 'Stock insuficiente: ' . implode(' / ', $errores);
@@ -73,7 +79,7 @@ class PerdidaController {
 
         $ok = $this->model->crear($cabecera, $lineas['items']);
         $_SESSION[$ok ? 'flash_success' : 'flash_error'] = $ok
-            ? 'Pérdida registrada y stock descontado correctamente.'
+            ? ($this->model->repetida ? 'Esa pérdida ya estaba registrada: no se volvió a descontar el stock.' : 'Pérdida registrada y stock descontado correctamente.')
             : ($this->model->error !== '' ? 'No se registró. ' . $this->model->error : 'Error al registrar la pérdida.');
 
         $this->redirect('perdidas' . $vetQuery);
@@ -124,8 +130,10 @@ class PerdidaController {
         $id  = (int)($_GET['id']  ?? 0);
         $vet = (int)($_GET['vet'] ?? 0);
         if ($id > 0 && Seguridad::esDeLaSucursal('perdidas', $id)) {
-            $this->model->eliminar($id);
-            $_SESSION['flash_success'] = 'Pérdida eliminada y stock restaurado.';
+            $ok = $this->model->eliminar($id);
+            $_SESSION[$ok ? 'flash_success' : 'flash_error'] = $ok
+                ? 'Pérdida eliminada y stock restaurado.'
+                : ($this->model->error !== '' ? 'No se eliminó. ' . $this->model->error : 'No se pudo eliminar (puede que ya estuviera eliminada).');
         } elseif ($id > 0) {
             $_SESSION['flash_error'] = 'La pérdida no pertenece a esta sucursal.';
         }
@@ -141,7 +149,7 @@ class PerdidaController {
         foreach ($ids as $i => $pid) {
             $pid  = (int)$pid;
             $cant = (int)($cantidades[$i] ?? 0);
-            $prec = (float)($precios[$i]  ?? 0);
+            $prec = max(0.0, (float)($precios[$i] ?? 0));
             if ($pid > 0 && $cant > 0) {
                 $items[] = ['producto_id' => $pid, 'cantidad' => $cant, 'precio_unitario' => $prec];
                 $total  += $cant * $prec;

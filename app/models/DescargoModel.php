@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/models/Inventario.php';
 
 class DescargoModel {
 
@@ -11,9 +12,11 @@ class DescargoModel {
     ];
 
     private mysqli $db;
+    private Inventario $inv;
 
     public function __construct() {
         $this->db = Database::getInstance()->getConnection();
+        $this->inv = new Inventario();
         $this->asegurarFecha();
         $this->asegurarGrupo();
     }
@@ -27,43 +30,50 @@ class DescargoModel {
 
     /**
      * Descarga varios productos con la misma fecha y motivo, en una sola transacción (todo o nada).
-     * $items: [[producto_id, cantidad], …]. Devuelve ['error' => '', 'grupo' => id] o ['error' => mensaje].
+     * $items: [[producto_id, cantidad], …]. Devuelve ['error' => '', 'grupo' => id, 'repetida' => bool] o ['error' => mensaje].
      */
     public function crearVarios(array $comun, array $items): array {
-        $this->db->begin_transaction();
+        $clave = (string)($comun['clave_op'] ?? '');
         try {
-            $grupo = 0;
-            foreach ($items as [$pid, $cant]) {
-                $upd = $this->db->prepare('UPDATE inventario SET stock = stock - ? WHERE veterinaria_id = ? AND producto_id = ? AND stock >= ?');
-                $upd->bind_param('iiii', $cant, $comun['veterinaria_id'], $pid, $cant);
-                $ok = $upd->execute() && $upd->affected_rows === 1;
-                $upd->close();
-                if (!$ok) {
-                    $this->db->rollback();
-                    $disp   = $this->getStock($comun['veterinaria_id'], $pid);
-                    $nombre = $this->db->query('SELECT nombre FROM productos WHERE id = ' . (int)$pid)->fetch_row()[0] ?? 'producto';
-                    return ['error' => "Stock insuficiente de $nombre: solicitado $cant, disponible $disp. No se descargó nada."];
+            $grupo = (int)$this->inv->transaccion(function () use ($comun, $items, $clave) {
+                if (!$items) throw new MovimientoInvalido('Agrega al menos un producto.');
+                $this->inv->bloquearInventario((int)$comun['veterinaria_id'], array_column($items, 0));
+                $grupo = 0;
+                foreach ($items as [$pid, $cant]) {
+                    $id = $this->insertar($comun, (int)$pid, (int)$cant, $grupo);
+                    if ($grupo === 0) {
+                        $grupo = $id;   // el primer descargo da el número del acta
+                        $this->db->query("UPDATE descargos SET grupo = $grupo WHERE id = $id");
+                    }
                 }
-                $ins = $this->db->prepare(
-                    'INSERT INTO descargos (grupo, veterinaria_id, producto_id, fecha, cantidad, precio_unitario, motivo, motivo_detalle, usuario_id)
-                     SELECT NULLIF(?, 0), ?, id, ?, ?, IF(precio_venta > 0, precio_venta, precio_compra), ?, NULLIF(?, \'\'), ? FROM productos WHERE id = ?'
-                );
-                $ins->bind_param('iisissii', $grupo, $comun['veterinaria_id'], $comun['fecha'], $cant, $comun['motivo'],
-                    $comun['motivo_detalle'], $comun['usuario_id'], $pid);
-                if (!$ins->execute() || $ins->affected_rows !== 1) throw new Exception('No se insertó el descargo');
-                $id = (int)$this->db->insert_id;
-                $ins->close();
-                if ($grupo === 0) {
-                    $grupo = $id;   // el primer descargo da el número del acta
-                    $this->db->query("UPDATE descargos SET grupo = $grupo WHERE id = $id");
-                }
-            }
-            $this->db->commit();
-            return ['error' => '', 'grupo' => $grupo];
+                $this->inv->anotarDocumento($clave, $grupo);
+                return $grupo;
+            }, $clave);
+            return ['error' => '', 'grupo' => $grupo, 'repetida' => false];
+        } catch (OperacionRepetida $e) {
+            return ['error' => '', 'grupo' => $e->documentoId, 'repetida' => true];
         } catch (Exception $e) {
-            $this->db->rollback();
-            return ['error' => 'Error al registrar el descargo.'];
+            $motivo = Inventario::motivo($e);
+            return ['error' => $motivo !== '' ? $motivo . ' No se descargó nada.' : 'Error al registrar el descargo.'];
         }
+    }
+
+    /** Inserta un descargo y saca sus unidades del inventario (dentro de una transacción). Devuelve el id. */
+    private function insertar(array $d, int $pid, int $cantidad, int $grupo): int {
+        Inventario::unidades([['producto_id' => $pid, 'cantidad' => $cantidad]]);   // producto y cantidad válidos
+        $ins = $this->db->prepare(
+            'INSERT INTO descargos (grupo, veterinaria_id, producto_id, fecha, cantidad, precio_unitario, motivo, motivo_detalle, usuario_id)
+             SELECT NULLIF(?, 0), ?, id, ?, ?, IF(precio_venta > 0, precio_venta, precio_compra), ?, NULLIF(?, \'\'), ? FROM productos WHERE id = ?'
+        );
+        $ins->bind_param('iisissii', $grupo, $d['veterinaria_id'], $d['fecha'], $cantidad, $d['motivo'],
+            $d['motivo_detalle'], $d['usuario_id'], $pid);
+        $ins->execute();
+        $insertado = $ins->affected_rows === 1;
+        $id = (int)$this->db->insert_id;
+        $ins->close();
+        if (!$insertado) throw new MovimientoInvalido('El producto no existe.');
+        $this->inv->mover((int)$d['veterinaria_id'], [$pid => -$cantidad], 'descargo', 'descargo', $id);
+        return $id;
     }
 
     /** Descargos elegidos (por id) de la sucursal, para un acta con todos ellos */
@@ -158,42 +168,18 @@ class DescargoModel {
      * Devuelve '' si todo salió bien o el mensaje de error.
      */
     public function crear(array $d): string {
-        $this->db->begin_transaction();
-        try {
-            // Descuenta solo si alcanza el stock (evita negativos aunque dos usuarios descarguen a la vez)
-            $upd = $this->db->prepare(
-                'UPDATE inventario SET stock = stock - ?
-                  WHERE veterinaria_id = ? AND producto_id = ? AND stock >= ?'
-            );
-            $upd->bind_param('iiii', $d['cantidad'], $d['veterinaria_id'], $d['producto_id'], $d['cantidad']);
-            $descontado = $upd->execute() && $upd->affected_rows === 1;
-            $upd->close();
+        $r = $this->crearVarios($d, [[(int)$d['producto_id'], (int)$d['cantidad']]]);
+        return $r['error'];
+    }
 
-            if (!$descontado) {
-                $this->db->rollback();
-                $disp = $this->getStock($d['veterinaria_id'], $d['producto_id']);
-                return "Stock insuficiente: solicitado {$d['cantidad']}, disponible $disp.";
-            }
-
-            $ins = $this->db->prepare(
-                'INSERT INTO descargos (veterinaria_id, producto_id, fecha, cantidad, precio_unitario, motivo, motivo_detalle, usuario_id)
-                 SELECT ?, id, ?, ?, IF(precio_venta > 0, precio_venta, precio_compra), ?, NULLIF(?, \'\'), ? FROM productos WHERE id = ?'
-            );
-            $ins->bind_param('isissii',
-                $d['veterinaria_id'], $d['fecha'], $d['cantidad'], $d['motivo'], $d['motivo_detalle'], $d['usuario_id'], $d['producto_id']
-            );
-            $insertado = $ins->execute() && $ins->affected_rows === 1;
-            $ins->close();
-            if (!$insertado) {
-                throw new Exception('No se insertó el descargo');
-            }
-
-            $this->db->commit();
-            return '';
-        } catch (Exception $e) {
-            $this->db->rollback();
-            return 'Error al registrar el descargo.';
-        }
+    /** El descargo bloqueado hasta el fin de la transacción */
+    private function bloquear(int $id, int $veterinaria_id): ?array {
+        $sel = $this->db->prepare('SELECT producto_id, cantidad FROM descargos WHERE id = ? AND veterinaria_id = ? FOR UPDATE');
+        $sel->bind_param('ii', $id, $veterinaria_id);
+        $sel->execute();
+        $row = $sel->get_result()->fetch_assoc();
+        $sel->close();
+        return $row ?: null;
     }
 
     /**
@@ -202,99 +188,37 @@ class DescargoModel {
      * Devuelve '' si todo salió bien o el mensaje de error.
      */
     public function actualizar(int $id, int $veterinaria_id, string $fecha, int $cantidad, string $motivo, string $detalle): string {
-        $this->db->begin_transaction();
         try {
-            $sel = $this->db->prepare('SELECT producto_id, cantidad FROM descargos WHERE id = ? AND veterinaria_id = ? FOR UPDATE');
-            $sel->bind_param('ii', $id, $veterinaria_id);
-            $sel->execute();
-            $row = $sel->get_result()->fetch_assoc();
-            $sel->close();
-            if (!$row) {
-                $this->db->rollback();
-                return 'El descargo no existe.';
-            }
+            $this->inv->transaccion(function () use ($id, $veterinaria_id, $fecha, $cantidad, $motivo, $detalle) {
+                $row = $this->bloquear($id, $veterinaria_id);
+                if (!$row) throw new MovimientoInvalido('El descargo no existe.');
+                if ($cantidad <= 0) throw new MovimientoInvalido('La cantidad debe ser mayor a cero.');
 
-            $diferencia = $cantidad - (int)$row['cantidad'];
-            if ($diferencia > 0) {
-                $upd = $this->db->prepare(
-                    'UPDATE inventario SET stock = stock - ? WHERE veterinaria_id = ? AND producto_id = ? AND stock >= ?'
-                );
-                $upd->bind_param('iiii', $diferencia, $veterinaria_id, $row['producto_id'], $diferencia);
-                $ok = $upd->execute() && $upd->affected_rows === 1;
-                $upd->close();
-                if (!$ok) {
-                    $this->db->rollback();
-                    $disp = $this->getStock($veterinaria_id, (int)$row['producto_id']);
-                    return "Stock insuficiente para aumentar el descargo: faltan $diferencia y hay $disp disponible(s).";
-                }
-            } elseif ($diferencia < 0) {
-                $devolver = -$diferencia;
-                $inv = $this->db->prepare(
-                    'INSERT INTO inventario (veterinaria_id, producto_id, stock) VALUES (?, ?, ?)
-                     ON DUPLICATE KEY UPDATE stock = stock + VALUES(stock)'
-                );
-                $inv->bind_param('iii', $veterinaria_id, $row['producto_id'], $devolver);
-                if (!$inv->execute()) throw new Exception('No se devolvió el stock');
-                $inv->close();
-            }
-
-            $up = $this->db->prepare("UPDATE descargos SET fecha = ?, cantidad = ?, motivo = ?, motivo_detalle = NULLIF(?, '') WHERE id = ?");
-            $up->bind_param('sissi', $fecha, $cantidad, $motivo, $detalle, $id);
-            if (!$up->execute()) throw new Exception('No se actualizó el descargo');
-            $up->close();
-
-            $this->db->commit();
+                $up = $this->db->prepare("UPDATE descargos SET fecha = ?, cantidad = ?, motivo = ?, motivo_detalle = NULLIF(?, '') WHERE id = ?");
+                $up->bind_param('sissi', $fecha, $cantidad, $motivo, $detalle, $id);
+                $up->execute();
+                $up->close();
+                $this->inv->mover($veterinaria_id, [(int)$row['producto_id'] => (int)$row['cantidad'] - $cantidad], 'descargo_editado', 'descargo', $id);
+                return true;
+            });
             return '';
         } catch (Exception $e) {
-            $this->db->rollback();
-            return 'Error al editar el descargo.';
+            return Inventario::motivo($e) ?: 'Error al editar el descargo.';
         }
     }
 
     /** Anula el descargo y devuelve las unidades al inventario */
     public function eliminar(int $id, int $veterinaria_id): bool {
-        $this->db->begin_transaction();
         try {
-            $sel = $this->db->prepare('SELECT producto_id, cantidad FROM descargos WHERE id = ? AND veterinaria_id = ? FOR UPDATE');
-            $sel->bind_param('ii', $id, $veterinaria_id);
-            $sel->execute();
-            $row = $sel->get_result()->fetch_assoc();
-            $sel->close();
-            if (!$row) {
-                $this->db->rollback();
-                return false;
-            }
-
-            $inv = $this->db->prepare(
-                'INSERT INTO inventario (veterinaria_id, producto_id, stock) VALUES (?, ?, ?)
-                 ON DUPLICATE KEY UPDATE stock = stock + VALUES(stock)'
-            );
-            $inv->bind_param('iii', $veterinaria_id, $row['producto_id'], $row['cantidad']);
-            $okInv = $inv->execute();
-            $inv->close();
-
-            $del = $this->db->prepare('DELETE FROM descargos WHERE id = ?');
-            $del->bind_param('i', $id);
-            $okDel = $del->execute();
-            $del->close();
-            if (!$okInv || !$okDel) {
-                throw new Exception('No se pudo anular el descargo');
-            }
-
-            $this->db->commit();
-            return true;
+            return (bool)$this->inv->transaccion(function () use ($id, $veterinaria_id) {
+                $row = $this->bloquear($id, $veterinaria_id);
+                if (!$row) return false;
+                $this->inv->mover($veterinaria_id, [(int)$row['producto_id'] => (int)$row['cantidad']], 'descargo_anulado', 'descargo', $id);
+                $this->db->query("DELETE FROM descargos WHERE id = $id");
+                return true;
+            });
         } catch (Exception $e) {
-            $this->db->rollback();
             return false;
         }
-    }
-
-    private function getStock(int $veterinaria_id, int $producto_id): int {
-        $stmt = $this->db->prepare('SELECT stock FROM inventario WHERE veterinaria_id = ? AND producto_id = ?');
-        $stmt->bind_param('ii', $veterinaria_id, $producto_id);
-        $stmt->execute();
-        $stock = (int)($stmt->get_result()->fetch_row()[0] ?? 0);
-        $stmt->close();
-        return $stock;
     }
 }

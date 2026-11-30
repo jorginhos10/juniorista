@@ -48,6 +48,19 @@ class Seguridad {
     }
 
     /**
+     * Huella de un envío de formulario: el mismo formulario enviado dos veces con los mismos datos (doble clic,
+     * reintento de red, recargar la página de envío) produce la misma clave y la operación se aplica una sola vez.
+     * '' si el formulario no trae identificador (se procesa como siempre).
+     */
+    public static function claveOperacion(string $accion): string {
+        $op = $_POST['_op'] ?? '';
+        if (!is_string($op) || $op === '') return '';
+        $datos = $_POST;
+        unset($datos['_op'], $datos['_csrf']);
+        return hash('sha256', ($_SESSION['usuario_id'] ?? 0) . '|' . $accion . '|' . $op . '|' . serialize($datos));
+    }
+
+    /**
      * Para usuarios que no son admin, la sucursal enviada por el formulario o la URL se reemplaza por la de su sesión.
      * set_vet queda fuera: ahí «vet» es la sucursal a la que se quiere cambiar y se valida contra las asignadas.
      */
@@ -100,10 +113,11 @@ class Seguridad {
         }
         $t = htmlspecialchars($_SESSION['csrf'], ENT_QUOTES);
 
-        // 1. Formularios POST
+        // 1. Formularios POST: token y un identificador de esta carga de la página (evita aplicar dos veces el mismo envío)
+        $op = bin2hex(random_bytes(12));
         $html = preg_replace(
             '/(<form\b[^>]*\bmethod\s*=\s*["\']?post["\']?[^>]*>)/i',
-            '$1<input type="hidden" name="_csrf" value="' . $t . '">',
+            '$1<input type="hidden" name="_csrf" value="' . $t . '"><input type="hidden" name="_op" value="' . $op . '">',
             $html
         );
 

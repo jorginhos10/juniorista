@@ -129,6 +129,13 @@ class VentaController {
             $this->redirect($volver);
         }
 
+        // Mismo formulario enviado otra vez (doble clic, reintento): la venta ya quedó registrada
+        $clave = $venta_id > 0 ? '' : Seguridad::claveOperacion('ventas/registrar');
+        if ($this->model->yaRegistrada($clave) !== null) {
+            $_SESSION['flash_success'] = 'Esa venta ya estaba registrada: no se volvió a guardar ni a descontar el stock.';
+            $this->redirect('ventas' . $vetQuery);
+        }
+
         // Al editar, lo que ya tenía la venta cuenta como disponible (vuelve al inventario antes de descontar)
         $errores = $this->model->validarStock($lineas['items'], $veterinaria_id, $venta_id);
         if (!empty($errores)) {
@@ -205,19 +212,25 @@ class VentaController {
             'subtotal'       => $subtotal,
             'total'          => $total,
             'usuario_id'     => (int)($_SESSION['usuario_id'] ?? 0),
+            'clave_op'       => $clave,
         ];
 
         if ($venta_id > 0) {
             $ok = $this->model->actualizar($venta_id, $cabecera, $lineas['items']);
             $_SESSION[$ok ? 'flash_success' : 'flash_error'] = $ok
                 ? 'Venta actualizada. El stock se ajustó con los cambios.'
-                : ($this->model->error !== '' ? 'No se guardaron cambios. Stock insuficiente: ' . $this->model->error : 'Error al actualizar la venta. No se guardaron cambios.');
+                : ($this->model->error !== '' ? 'No se guardaron cambios. ' . $this->model->error : 'Error al actualizar la venta. No se guardaron cambios.');
         } else {
             $ok = $this->model->crear($cabecera, $lineas['items']);
             $venta_id = $ok ? $this->model->ultimaVenta : 0;
             $_SESSION[$ok ? 'flash_success' : 'flash_error'] = $ok
                 ? 'Venta registrada correctamente. Stock actualizado.'
-                : ($this->model->error !== '' ? 'No se registró la venta. Stock insuficiente: ' . $this->model->error : 'Error al registrar la venta.');
+                : ($this->model->error !== '' ? 'No se registró la venta. ' . $this->model->error : 'Error al registrar la venta.');
+            // Dos envíos a la vez: el segundo llega aquí; la venta (y sus fotos y descuento) ya los hizo el primero
+            if ($this->model->repetida) {
+                $_SESSION['flash_success'] = 'Esa venta ya estaba registrada: no se volvió a guardar ni a descontar el stock.';
+                $this->redirect('ventas' . $vetQuery);
+            }
         }
 
         if ($ok && $consumeAutorizacion) {
@@ -561,7 +574,6 @@ class VentaController {
         $ids      = $post['producto_id']      ?? [];
         $cantidades = $post['cantidad']        ?? [];
         $precios    = $post['precio_unitario'] ?? [];
-        $descuentos = $post['desc_linea']      ?? [];
 
         $items    = [];
         $subtotal = 0;
@@ -569,8 +581,9 @@ class VentaController {
         foreach ($ids as $i => $pid) {
             $pid  = (int)$pid;
             $cant = (int)($cantidades[$i]  ?? 0);
-            $prec = (float)($precios[$i]   ?? 0);
-            $desc = (float)($descuentos[$i] ?? 0);
+            $prec = max(0.0, (float)($precios[$i] ?? 0));
+            // El descuento de una venta es el general (el que se autoriza): no se admite uno oculto por línea
+            $desc = 0.0;
             if ($pid > 0 && $cant > 0) {
                 $items[]   = ['producto_id' => $pid, 'cantidad' => $cant, 'precio_unitario' => $prec, 'descuento' => $desc];
                 $subtotal += ($cant * $prec) - $desc;
