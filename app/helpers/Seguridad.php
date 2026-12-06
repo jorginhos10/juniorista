@@ -134,11 +134,13 @@ class Seguridad {
         $script = '<meta name="csrf-token" content="' . $t . '"><script>(function(){var t="' . $t . '",f=window.fetch;'
             . 'window.fetch=function(u,o){o=o||{};var h=new Headers(o.headers||{});h.set("X-CSRF-Token",t);o.headers=h;return f(u,o);};'
             . 'window.escHtml=function(v){return String(v==null?"":v).replace(/[&<>"\']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"}[c];});};})();</script>';
-        return preg_replace('/<\/head>/i', $script . '</head>', $html, 1);
+        $html = preg_replace('/<\/head>/i', $script . '</head>', $html, 1);
+        require_once ROOT . '/app/helpers/SoloAdmin.php';
+        return SoloAdmin::ocultarBotones($html);
     }
 
     /** Vuelve a la página anterior solo si es de esta misma aplicación */
-    private static function volverSeguro(): string {
+    public static function volverSeguro(): string {
         $ref = $_SERVER['HTTP_REFERER'] ?? '';
         $host = $_SERVER['HTTP_HOST'] ?? '';
         if ($ref !== '' && parse_url($ref, PHP_URL_HOST) === parse_url('http://' . $host, PHP_URL_HOST)

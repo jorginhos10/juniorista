@@ -49,6 +49,10 @@ Seguridad::forzarSucursal($uri);
 require_once ROOT . '/app/helpers/Permisos.php';
 Permisos::asegurarSucursal();
 Permisos::verificar($uri);
+
+// Editar, anular o eliminar registros es solo del administrador (excepto los gastos)
+require_once ROOT . '/app/helpers/SoloAdmin.php';
+SoloAdmin::verificar($uri);
 ob_start([Seguridad::class, 'inyectar']);
 
 switch ($uri) {
