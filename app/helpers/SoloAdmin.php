@@ -3,6 +3,7 @@
 /**
  * Solo un administrador puede editar, anular o eliminar lo ya registrado. Los demás usuarios pueden consultar
  * y registrar cosas nuevas; lo único que pueden editar son los gastos.
+ * Excepción: el veterinario también edita la parte clínica (historial médico, fórmulas, hospitalización y órdenes).
  * El router (index.php) bloquea la petición y las páginas ocultan los botones.
  */
 class SoloAdmin {
@@ -63,8 +64,19 @@ class SoloAdmin {
         '/almacen/toggle?', '/proveedores/toggle?', '/formulas/nueva?id=',
     ];
 
+    /** Módulos clínicos que el veterinario sí puede editar */
+    private const CLINICOS = ['historial', 'formulas', 'hospitalizacion', 'ordenes-cirugia', 'ordenes-laboratorio'];
+
+    private static string $rutaActual = '';
+
     private static function esAdmin(): bool {
         return ($_SESSION['usuario_rol'] ?? '') === 'admin';
+    }
+
+    /** ¿Esta ruta es de la parte clínica y el usuario es veterinario? */
+    private static function esClinicoDelVeterinario(string $ruta): bool {
+        return ($_SESSION['usuario_rol'] ?? '') === 'veterinario'
+            && in_array(explode('/', $ruta)[0], self::CLINICOS, true);
     }
 
     /** ¿La petición edita o quita algo ya registrado? */
@@ -79,7 +91,9 @@ class SoloAdmin {
 
     /** Detiene la petición si un usuario que no es administrador intenta editar */
     public static function verificar(string $ruta): void {
-        if (!isset($_SESSION['usuario_id']) || self::esAdmin() || !self::esEdicion($ruta, $_GET, $_POST)) return;
+        self::$rutaActual = $ruta;
+        if (!isset($_SESSION['usuario_id']) || self::esAdmin() || self::esClinicoDelVeterinario($ruta)
+            || !self::esEdicion($ruta, $_GET, $_POST)) return;
 
         $mensaje = 'Solo un administrador puede editar, anular o eliminar registros.';
         if (!empty($_SERVER['HTTP_X_CSRF_TOKEN']) || str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')) {
@@ -95,7 +109,7 @@ class SoloAdmin {
 
     /** Oculta los botones de edición en las páginas de quien no es administrador */
     public static function ocultarBotones(string $html): string {
-        if (!isset($_SESSION['usuario_id']) || self::esAdmin()) return $html;
+        if (!isset($_SESSION['usuario_id']) || self::esAdmin() || self::esClinicoDelVeterinario(self::$rutaActual)) return $html;
         $selectores = array_merge(
             array_map(fn($f) => '[onclick^="' . $f . '("]', self::BOTONES),
             array_map(fn($e) => 'a[href*="' . $e . '"]', self::ENLACES)
