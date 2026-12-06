@@ -798,6 +798,16 @@ switch ($uri) {
         (new ArqueoController())->registrar();
         break;
 
+    case 'vencimientos':
+        require_once ROOT . '/app/controllers/VencimientoController.php';
+        (new VencimientoController())->index();
+        break;
+
+    case 'vencimientos/resumen':
+        require_once ROOT . '/app/controllers/VencimientoController.php';
+        (new VencimientoController())->resumen();
+        break;
+
     case 'stock-global':
         // Consulta de stock de todos los productos en todas las sucursales (cualquier usuario con sesión)
         header('Content-Type: application/json; charset=utf-8');

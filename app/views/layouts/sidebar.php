@@ -178,3 +178,4 @@ document.addEventListener('DOMContentLoaded', function () {
 </script>
 
 <?php require ROOT . '/app/views/layouts/stock_global.php'; ?>
+<?php require ROOT . '/app/views/layouts/campana_vencimientos.php'; ?>
