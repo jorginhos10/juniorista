@@ -284,6 +284,7 @@
     <div class="modal-dialog modal-lg modal-dialog-centered">
         <div class="modal-content border-0 shadow">
             <form method="POST" action="<?= BASE_URL ?>/almacen/agregar" id="formProducto" enctype="multipart/form-data">
+                <input type="hidden" name="alcance_nombre" id="alcanceNombre" value="todas">
                 <input type="hidden" name="alcance_precio" id="alcancePrecio" value="todas">
                 <input type="hidden" name="veterinaria_id" value="<?= $veterinaria_id ?>">
 
@@ -435,6 +436,27 @@
     .rel-codigo { color: #94a3b8; font-size: .75rem; white-space: nowrap; }
     .rel-vacio { padding: .5rem .75rem; font-size: .82rem; color: #94a3b8; }
 </style>
+<!-- Cambio de nombre: ¿esta veterinaria, todas o cancelar? -->
+<div class="modal fade" id="modalAlcanceNombre" tabindex="-1" aria-hidden="true" style="z-index:1100">
+    <div class="modal-dialog modal-dialog-centered modal-sm">
+        <div class="modal-content border-0 shadow">
+            <div class="modal-body text-center p-4">
+                <i class="bi bi-pencil-square fs-1 text-primary"></i>
+                <h6 class="fw-bold mt-2">Cambio de nombre</h6>
+                <p class="small text-muted mb-3 text-break">
+                    De <strong id="alcn-antes"></strong> a <strong id="alcn-ahora"></strong>.<br>
+                    ¿Dónde se aplica?
+                </p>
+                <div class="d-grid gap-2">
+                    <button type="button" class="btn btn-primary-custom" onclick="elegirAlcance('nombre', 'sucursal')">Cambiar en la veterinaria actual</button>
+                    <button type="button" class="btn btn-outline-primary" onclick="elegirAlcance('nombre', 'todas')">Cambiar en todas</button>
+                    <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Cancelar</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Cambio de precio de venta: ¿esta veterinaria, todas o cancelar? -->
 <div class="modal fade" id="modalAlcancePrecio" tabindex="-1" aria-hidden="true" style="z-index:1100">
     <div class="modal-dialog modal-dialog-centered modal-sm">
@@ -447,8 +469,8 @@
                     ¿Dónde se aplica?
                 </p>
                 <div class="d-grid gap-2">
-                    <button type="button" class="btn btn-primary-custom" onclick="elegirAlcancePrecio('sucursal')">Cambiar en la veterinaria actual</button>
-                    <button type="button" class="btn btn-outline-primary" onclick="elegirAlcancePrecio('todas')">Cambiar en todas</button>
+                    <button type="button" class="btn btn-primary-custom" onclick="elegirAlcance('precio', 'sucursal')">Cambiar en la veterinaria actual</button>
+                    <button type="button" class="btn btn-outline-primary" onclick="elegirAlcance('precio', 'todas')">Cambiar en todas</button>
                     <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Cancelar</button>
                 </div>
             </div>
@@ -510,30 +532,55 @@ function verFoto(url, nombre) {
     bootstrap.Modal.getOrCreateInstance(document.getElementById('modalFoto')).show();
 }
 
-// Cambio de precio de venta al editar: se pregunta si aplica solo en esta veterinaria, en todas, o se cancela
+// Cambio de nombre o de precio de venta al editar: por cada uno se pregunta si aplica solo en esta veterinaria,
+// en todas, o se cancela
 const HAY_VARIAS_VET = <?= count($veterinarias) > 1 ? 'true' : 'false' ?>;
-let precioVentaOriginal = null, alcancePrecioElegido = false;
+let nombreOriginal = null, precioVentaOriginal = null;
+let alcanceElegido = {};      // { nombre: 'sucursal'|'todas', precio: ... }
+let eligiendoAlcance = false;
 const fmtPrecio = n => '$' + Number(n).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const modalDe = campo => document.getElementById(campo === 'nombre' ? 'modalAlcanceNombre' : 'modalAlcancePrecio');
 document.getElementById('formProducto').addEventListener('submit', e => {
     const editando = document.getElementById('formProducto').action.includes('id=');
-    const nuevo = parseFloat(document.getElementById('inp-precio_venta').value) || 0;
-    if (!alcancePrecioElegido) document.getElementById('alcancePrecio').value = 'todas';
-    if (HAY_VARIAS_VET && editando && precioVentaOriginal !== null && Math.abs(nuevo - precioVentaOriginal) > 0.001 && !alcancePrecioElegido) {
-        e.preventDefault();
+    document.getElementById('alcanceNombre').value = alcanceElegido.nombre || 'todas';
+    document.getElementById('alcancePrecio').value = alcanceElegido.precio || 'todas';
+    if (!HAY_VARIAS_VET || !editando || precioVentaOriginal === null) return;
+
+    const nombre = document.getElementById('inp-nombre').value.trim();
+    const precio = parseFloat(document.getElementById('inp-precio_venta').value) || 0;
+    let falta = '';
+    if (nombre !== '' && nombre !== nombreOriginal && !alcanceElegido.nombre) {
+        falta = 'nombre';
+        document.getElementById('alcn-antes').textContent = nombreOriginal;
+        document.getElementById('alcn-ahora').textContent = nombre;
+    } else if (Math.abs(precio - precioVentaOriginal) > 0.001 && !alcanceElegido.precio) {
+        falta = 'precio';
         document.getElementById('alc-antes').textContent = fmtPrecio(precioVentaOriginal);
-        document.getElementById('alc-ahora').textContent = fmtPrecio(nuevo);
-        bootstrap.Modal.getOrCreateInstance(document.getElementById('modalAlcancePrecio')).show();
+        document.getElementById('alc-ahora').textContent = fmtPrecio(precio);
     }
+    if (!falta) return;
+    e.preventDefault();
+    bootstrap.Modal.getOrCreateInstance(modalDe(falta)).show();
 });
-function elegirAlcancePrecio(a) {
-    document.getElementById('alcancePrecio').value = a;
-    alcancePrecioElegido = true;
-    document.getElementById('formProducto').requestSubmit();
+function elegirAlcance(campo, alcance) {
+    alcanceElegido[campo] = alcance;
+    eligiendoAlcance = true;
+    // se espera a que la ventana cierre: si también cambió el otro dato, se abre su pregunta
+    modalDe(campo).addEventListener('hidden.bs.modal', () => {
+        eligiendoAlcance = false;
+        document.getElementById('formProducto').requestSubmit();
+    }, { once: true });
+    bootstrap.Modal.getInstance(modalDe(campo)).hide();
 }
+// Cancelar (botón, Esc o clic fuera) olvida lo ya elegido
+['nombre', 'precio'].forEach(campo => modalDe(campo).addEventListener('hidden.bs.modal', () => {
+    if (!eligiendoAlcance) alcanceElegido = {};
+}));
 
 // Editar producto: rellena el modal con los datos existentes
 function editarProducto(p) {
-    precioVentaOriginal = parseFloat(p.precio_venta) || 0; alcancePrecioElegido = false;
+    nombreOriginal = String(p.nombre ?? '').trim();
+    precioVentaOriginal = parseFloat(p.precio_venta) || 0; alcanceElegido = {};
     document.getElementById('modalTitulo').textContent = 'Editar producto';
     document.getElementById('formProducto').action = '<?= BASE_URL ?>/almacen/agregar?id=' + p.id;
     ['nombre','codigo','descripcion','categoria','unidad','precio_compra','precio_venta','stock_minimo','stock'].forEach(campo => {
@@ -549,7 +596,7 @@ function editarProducto(p) {
 
 // "Agregar producto" abre el formulario limpio (antes conservaba los datos del último producto editado)
 document.querySelector('[data-bs-target="#modalAgregarProducto"]')?.addEventListener('click', () => {
-    precioVentaOriginal = null; alcancePrecioElegido = false;
+    nombreOriginal = precioVentaOriginal = null; alcanceElegido = {};
     document.getElementById('formProducto').reset();
     document.getElementById('formProducto').action = '<?= BASE_URL ?>/almacen/agregar';
     document.getElementById('modalTitulo').textContent = 'Agregar producto';

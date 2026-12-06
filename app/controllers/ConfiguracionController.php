@@ -262,12 +262,16 @@ class ConfiguracionController {
             $antes = $id > 0 ? $modelo->find($id, $veterinaria_id) : null;
             if ($modelo->guardar($id, $veterinaria_id, $tipo, $nombre, $precio)) {
                 $_SESSION['flash_success'] = $etq . ' «' . $nombre . '» guardado.';
-                // Cambio de precio: solo esta sucursal o también las demás (se elige al guardar)
+                // Cambio de precio o de nombre: solo esta sucursal o también las demás (se elige al guardar).
+                // El precio va primero porque las demás sucursales se buscan por el nombre anterior.
+                $aplicado = fn(string $que, int $n) => $n > 0
+                    ? ' ' . $que . ' aplicado también en ' . $n . ' sucursal' . ($n === 1 ? '' : 'es') . ' más.'
+                    : ' ' . $que . ': no se cambió en ninguna otra sucursal.';
                 if ($antes && abs((float)$antes['precio'] - $precio) > 0.001 && ($_POST['alcance'] ?? '') === 'todas') {
-                    $n = $modelo->precioEnOtrasSucursales($veterinaria_id, $tipo, $antes['nombre'], $precio);
-                    $_SESSION['flash_success'] .= $n > 0
-                        ? ' Precio aplicado también en ' . $n . ' sucursal' . ($n === 1 ? '' : 'es') . ' más.'
-                        : ' Ninguna otra sucursal lo tiene en su catálogo.';
+                    $_SESSION['flash_success'] .= $aplicado('Precio', $modelo->precioEnOtrasSucursales($veterinaria_id, $tipo, $antes['nombre'], $precio));
+                }
+                if ($antes && $antes['nombre'] !== $nombre && ($_POST['alcance_nombre'] ?? '') === 'todas') {
+                    $_SESSION['flash_success'] .= $aplicado('Nombre', $modelo->nombreEnOtrasSucursales($veterinaria_id, $tipo, $antes['nombre'], $nombre));
                 }
             } else {
                 $_SESSION['flash_error'] = 'No se pudo guardar.';

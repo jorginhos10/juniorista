@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 require_once ROOT . '/app/models/Inventario.php';
 
 class IngresoModel {
@@ -73,12 +74,12 @@ class IngresoModel {
         if ($veterinaria_id <= 0) return [];
         $stmt = $this->db->prepare(
             "SELECT i.id AS ingreso_id, i.created_at, i.tipo, i.proveedor,
-                    p.nombre AS producto, p.codigo, d.cantidad, d.precio_unitario, d.lote, d.fecha_vencimiento
+                    " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS producto, p.codigo, d.cantidad, d.precio_unitario, d.lote, d.fecha_vencimiento
                FROM ingreso_detalles d
                JOIN ingresos  i ON i.id = d.ingreso_id
                JOIN productos p ON p.id = d.producto_id
               WHERE i.veterinaria_id = ?
-           ORDER BY i.created_at DESC, i.id DESC, p.nombre ASC"
+           ORDER BY i.created_at DESC, i.id DESC, producto ASC"
         );
         $stmt->bind_param('i', $veterinaria_id);
         $stmt->execute();
@@ -105,7 +106,7 @@ class IngresoModel {
 
     public function getDetalles(int $ingreso_id): array {
         $stmt = $this->db->prepare(
-            'SELECT d.*, p.nombre AS producto_nombre, p.codigo, p.unidad,
+            'SELECT d.*, ' . NombreProducto::sql('(SELECT veterinaria_id FROM ingresos WHERE id = d.ingreso_id)', 'p') . ' AS producto_nombre, p.codigo, p.unidad,
                     COALESCE(NULLIF(d.precio_venta, 0), p.precio_venta, 0) AS venta_unitaria   -- la del ingreso o, si no tiene, la actual del producto
              FROM ingreso_detalles d
              JOIN productos p ON p.id = d.producto_id
@@ -144,13 +145,13 @@ class IngresoModel {
     public function getProductos(int $veterinaria_id = 0): array {
         if ($veterinaria_id > 0) {
             $stmt = $this->db->prepare(
-                'SELECT p.id, p.nombre, p.codigo, p.unidad, p.precio_compra, p.precio_venta,
+                'SELECT p.id, ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS nombre, p.codigo, p.unidad, p.precio_compra, p.precio_venta,
                         COALESCE(inv.stock, 0) AS stock
                  FROM productos p
                  LEFT JOIN inventario inv ON inv.producto_id = p.id
                      AND inv.veterinaria_id = ?
                  WHERE p.activo = 1
-                 ORDER BY p.nombre ASC'
+                 ORDER BY nombre ASC'
             );
             $stmt->bind_param('i', $veterinaria_id);
             $stmt->execute();
@@ -521,7 +522,7 @@ class IngresoModel {
         $filtro = "i.veterinaria_id = ? AND i.tipo != 'transferencia_salida' AND DATE(i.created_at) BETWEEN ? AND ?";
 
         $stmt = $this->db->prepare(
-            "SELECT p.id, p.codigo, p.nombre, p.unidad, p.precio_venta,
+            "SELECT p.id, p.codigo, " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS nombre, p.unidad, p.precio_venta,
                     SUM(d.cantidad) * p.precio_venta AS venta,
                     SUM(d.cantidad * (p.precio_venta - d.precio_unitario)) AS ganancia,
                     SUM(d.cantidad) AS cantidad, SUM(d.cantidad * d.precio_unitario) AS total,
@@ -532,7 +533,7 @@ class IngresoModel {
                JOIN productos p ON p.id = d.producto_id
               WHERE $filtro
            GROUP BY p.id
-           ORDER BY p.nombre ASC"
+           ORDER BY nombre ASC"
         );
         $stmt->bind_param('iss', $veterinaria_id, $desde, $hasta);
         $stmt->execute();

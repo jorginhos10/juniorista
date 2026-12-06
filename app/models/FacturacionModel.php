@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 
 /** Vista unificada de todo lo cobrado: ventas y peluquería (recaudo directo) y abonos de tratamientos y laboratorios */
 class FacturacionModel {
@@ -30,7 +31,7 @@ class FacturacionModel {
         $partes = [
             'venta' =>
                 "SELECT 'venta' AS tipo, v.id, DATE(v.created_at) AS fecha, v.created_at AS creado,
-                        COALESCE((SELECT GROUP_CONCAT(CONCAT(d.cantidad, ' × ', p.nombre) ORDER BY d.id SEPARATOR ', ')
+                        COALESCE((SELECT GROUP_CONCAT(CONCAT(d.cantidad, ' × ', " . NombreProducto::sql('v.veterinaria_id', 'p') . ") ORDER BY d.id SEPARATOR ', ')
                                     FROM venta_detalles d JOIN productos p ON p.id = d.producto_id
                                    WHERE d.venta_id = v.id), '') AS detalle,
                         CONCAT(c.nombre, ' ', c.apellido) AS cliente, NULL AS mascota, NULL AS especie,
@@ -105,7 +106,7 @@ class FacturacionModel {
         if (!$venta) return null;
 
         $stmt = $this->db->prepare(
-            'SELECT d.cantidad, d.precio_unitario, d.descuento, d.subtotal, p.nombre, p.codigo, p.unidad
+            'SELECT d.cantidad, d.precio_unitario, d.descuento, d.subtotal, ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS nombre, p.codigo, p.unidad
                FROM venta_detalles d JOIN productos p ON p.id = d.producto_id
               WHERE d.venta_id = ? ORDER BY d.id'
         );

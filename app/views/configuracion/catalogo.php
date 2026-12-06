@@ -165,6 +165,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT;
                 <input type="hidden" name="id" id="i-id" value="0">
                 <input type="hidden" name="tipo" value="<?= htmlspecialchars($tipo) ?>">
                 <input type="hidden" name="alcance" id="i-alcance" value="sucursal">
+                <input type="hidden" name="alcance_nombre" id="i-alcance-nombre" value="sucursal">
                 <div class="modal-header border-0 pb-0">
                     <h5 class="modal-title fw-bold"><i class="bi <?= $tipos[$tipo][2] ?> me-2" style="color:<?= $tipos[$tipo][3] ?>"></i><span id="i-titulo"></span></h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -192,6 +193,24 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT;
     </div>
 </div>
 
+<!-- Cambio de nombre: ¿solo esta sucursal o todas? -->
+<div class="modal fade" id="modalAlcanceNombre" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-sm">
+        <div class="modal-content border-0 shadow">
+            <div class="modal-body text-center p-4">
+                <i class="bi bi-pencil-square fs-1 text-primary"></i>
+                <h6 class="fw-bold mt-2">Cambio de nombre</h6>
+                <p class="small text-muted mb-3">¿Aplicar el nuevo nombre solo en <strong><?= htmlspecialchars($sucursal['nombre'] ?? 'esta sucursal') ?></strong> o en todas las sucursales?</p>
+                <div class="d-grid gap-2">
+                    <button type="button" class="btn btn-primary-custom" onclick="confirmarAlcance('nombre', 'sucursal')">Solo esta sucursal</button>
+                    <button type="button" class="btn btn-outline-primary" onclick="confirmarAlcance('nombre', 'todas')">Todas las sucursales</button>
+                    <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Cancelar</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Cambio de precio: ¿solo esta sucursal o todas? -->
 <div class="modal fade" id="modalAlcance" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered modal-sm">
@@ -201,8 +220,8 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT;
                 <h6 class="fw-bold mt-2">Cambio de precio</h6>
                 <p class="small text-muted mb-3">¿Aplicar el nuevo precio solo en <strong><?= htmlspecialchars($sucursal['nombre'] ?? 'esta sucursal') ?></strong> o en todas las sucursales?</p>
                 <div class="d-grid gap-2">
-                    <button type="button" class="btn btn-primary-custom" onclick="confirmarAlcance('sucursal')">Solo esta sucursal</button>
-                    <button type="button" class="btn btn-outline-primary" onclick="confirmarAlcance('todas')">Todas las sucursales</button>
+                    <button type="button" class="btn btn-primary-custom" onclick="confirmarAlcance('precio', 'sucursal')">Solo esta sucursal</button>
+                    <button type="button" class="btn btn-outline-primary" onclick="confirmarAlcance('precio', 'todas')">Todas las sucursales</button>
                     <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Cancelar</button>
                 </div>
             </div>
@@ -234,31 +253,46 @@ $id('buscarItem').addEventListener('input', e => {
 <?php if ($esAdmin): ?>
 const modalItem = () => bootstrap.Modal.getOrCreateInstance($id('modalItem'));
 const HAY_OTRAS = <?= count($veterinarias) > 1 ? 'true' : 'false' ?>;
-let precioOriginal = 0, alcanceElegido = false;
+let nombreOriginal = '', precioOriginal = 0;
+let alcanceElegido = {}, eligiendoAlcance = false;
 const formItem = $id('i-id').form;
+const modalDe = campo => $id(campo === 'nombre' ? 'modalAlcanceNombre' : 'modalAlcance');
+const limpio = v => v.trim().replace(/\s+/g, ' ');
 formItem.addEventListener('submit', e => {
-    if (!alcanceElegido) $id('i-alcance').value = 'sucursal';
-    const editando = Number($id('i-id').value) > 0;
-    const cambio = Math.abs((parseFloat($id('i-precio').value) || 0) - precioOriginal) > 0.001;
-    if (HAY_OTRAS && editando && cambio && !alcanceElegido) {
-        e.preventDefault();
-        bootstrap.Modal.getOrCreateInstance($id('modalAlcance')).show();
-    }
+    $id('i-alcance').value = alcanceElegido.precio || 'sucursal';
+    $id('i-alcance-nombre').value = alcanceElegido.nombre || 'sucursal';
+    if (!HAY_OTRAS || !(Number($id('i-id').value) > 0)) return;
+    const nombre = limpio($id('i-nombre').value);
+    let falta = '';
+    if (nombre !== '' && nombre !== nombreOriginal && !alcanceElegido.nombre) falta = 'nombre';
+    else if (Math.abs((parseFloat($id('i-precio').value) || 0) - precioOriginal) > 0.001 && !alcanceElegido.precio) falta = 'precio';
+    if (!falta) return;
+    e.preventDefault();
+    bootstrap.Modal.getOrCreateInstance(modalDe(falta)).show();
 });
-function confirmarAlcance(a) {
-    $id('i-alcance').value = a;
-    alcanceElegido = true;
-    formItem.requestSubmit();
+function confirmarAlcance(campo, alcance) {
+    alcanceElegido[campo] = alcance;
+    eligiendoAlcance = true;
+    // se espera a que la ventana cierre: si también cambió el otro dato, se abre su pregunta
+    modalDe(campo).addEventListener('hidden.bs.modal', () => {
+        eligiendoAlcance = false;
+        formItem.requestSubmit();
+    }, { once: true });
+    bootstrap.Modal.getInstance(modalDe(campo)).hide();
 }
+// Cancelar (botón, Esc o clic fuera) olvida lo ya elegido
+['nombre', 'precio'].forEach(campo => modalDe(campo).addEventListener('hidden.bs.modal', () => {
+    if (!eligiendoAlcance) alcanceElegido = {};
+}));
 function nuevoItem() {
-    precioOriginal = 0; alcanceElegido = false;
+    nombreOriginal = ''; precioOriginal = 0; alcanceElegido = {};
     $id('i-id').value = 0; $id('i-nombre').value = ''; $id('i-precio').value = '';
     $id('i-titulo').textContent = 'Agregar ' + ETQ;
     modalItem().show();
     setTimeout(() => $id('i-nombre').focus(), 300);
 }
 function editarItem(x) {
-    precioOriginal = Number(x.precio) || 0; alcanceElegido = false;
+    nombreOriginal = limpio(String(x.nombre)); precioOriginal = Number(x.precio) || 0; alcanceElegido = {};
     $id('i-id').value = x.id; $id('i-nombre').value = x.nombre;
     $id('i-precio').value = Number(x.precio) > 0 ? x.precio : '';
     $id('i-titulo').textContent = 'Editar ' + ETQ;

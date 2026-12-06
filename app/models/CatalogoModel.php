@@ -99,6 +99,21 @@ class CatalogoModel {
         return max(0, $n);
     }
 
+    /** Renombra ese mismo elemento en las demás sucursales (salvo las que ya tengan el nombre nuevo). Devuelve cuántas cambió. */
+    public function nombreEnOtrasSucursales(int $veterinaria_id, string $tipo, string $anterior, string $nuevo): int {
+        $stmt = $this->db->prepare(
+            'UPDATE catalogo_servicios c
+          LEFT JOIN catalogo_servicios o ON o.veterinaria_id = c.veterinaria_id AND o.tipo = c.tipo AND o.activo = 1 AND o.nombre = ? AND o.id <> c.id
+                SET c.nombre = ?
+              WHERE c.activo = 1 AND c.tipo = ? AND c.nombre = ? AND c.veterinaria_id <> ? AND o.id IS NULL'
+        );
+        $stmt->bind_param('ssssi', $nuevo, $nuevo, $tipo, $anterior, $veterinaria_id);
+        $stmt->execute();
+        $n = $stmt->affected_rows;
+        $stmt->close();
+        return max(0, $n);
+    }
+
     public function existe(int $veterinaria_id, string $tipo, string $nombre, int $excluirId = 0): bool {
         $stmt = $this->db->prepare('SELECT 1 FROM catalogo_servicios WHERE activo = 1 AND veterinaria_id = ? AND tipo = ? AND nombre = ? AND id <> ? LIMIT 1');
         $stmt->bind_param('issi', $veterinaria_id, $tipo, $nombre, $excluirId);

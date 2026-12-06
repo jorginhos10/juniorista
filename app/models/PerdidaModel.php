@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 require_once ROOT . '/app/models/Inventario.php';
 
 class PerdidaModel {
@@ -56,7 +57,7 @@ class PerdidaModel {
 
     public function getDetalles(int $perdida_id): array {
         $stmt = $this->db->prepare(
-            'SELECT d.*, p.nombre AS producto_nombre, p.codigo, p.unidad
+            'SELECT d.*, ' . NombreProducto::sql('(SELECT veterinaria_id FROM perdidas WHERE id = d.perdida_id)', 'p') . ' AS producto_nombre, p.codigo, p.unidad
              FROM perdida_detalles d
              JOIN productos p ON p.id = d.producto_id
              WHERE d.perdida_id = ?'
@@ -136,13 +137,13 @@ class PerdidaModel {
     public function getProductos(int $veterinaria_id = 0): array {
         if ($veterinaria_id > 0) {
             $stmt = $this->db->prepare(
-                'SELECT p.id, p.nombre, p.codigo, p.unidad, p.precio_venta,
+                'SELECT p.id, ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS nombre, p.codigo, p.unidad, p.precio_venta,
                         COALESCE(inv.stock, 0) AS stock
                  FROM productos p
                  LEFT JOIN inventario inv ON inv.producto_id = p.id
                      AND inv.veterinaria_id = ?
                  WHERE p.activo = 1
-                 ORDER BY p.nombre ASC'
+                 ORDER BY nombre ASC'
             );
             $stmt->bind_param('i', $veterinaria_id);
             $stmt->execute();
@@ -178,7 +179,7 @@ class PerdidaModel {
             }
 
             $r = $this->db->query(
-                "SELECT pr.nombre, COALESCE(inv.stock, 0) AS stock
+                "SELECT " . NombreProducto::sql((int)$veterinaria_id, 'pr') . " AS nombre, COALESCE(inv.stock, 0) AS stock
                  FROM productos pr
                  LEFT JOIN inventario inv ON inv.producto_id = pr.id
                      AND inv.veterinaria_id = $veterinaria_id

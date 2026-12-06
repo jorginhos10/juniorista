@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 
 class ProductoModel {
 
@@ -10,6 +11,7 @@ class ProductoModel {
         $this->db = Database::getInstance()->getConnection();
         $this->asegurarTablaRelacionados();
         $this->asegurarPrecioSucursal();
+        NombreProducto::asegurarColumna();
     }
 
     /** Precio de venta propio de una sucursal (NULL = usa el precio general del producto) */
@@ -79,10 +81,10 @@ class ProductoModel {
     public function getAll(int $veterinaria_id = 0): array {
         if ($veterinaria_id > 0) {
             $stmt = $this->db->prepare(
-                'SELECT p.*, COALESCE(inv.stock, 0) AS stock, COALESCE(inv.precio_venta, p.precio_venta) AS precio_venta
+                'SELECT p.*, COALESCE(inv.nombre_sucursal, p.nombre) AS nombre, COALESCE(inv.stock, 0) AS stock, COALESCE(inv.precio_venta, p.precio_venta) AS precio_venta
                  FROM productos p
                  LEFT JOIN inventario inv ON inv.producto_id = p.id AND inv.veterinaria_id = ?
-                 ORDER BY p.activo DESC, p.nombre ASC'
+                 ORDER BY p.activo DESC, COALESCE(inv.nombre_sucursal, p.nombre) ASC'
             );
             $stmt->bind_param('i', $veterinaria_id);
             $stmt->execute();
@@ -160,31 +162,50 @@ class ProductoModel {
         return $v;
     }
 
+    /** Nombre que ve una sucursal: el suyo propio si lo tiene y, si no, el general del producto */
+    public function nombreVigente(int $id, int $veterinaria_id): string {
+        $stmt = $this->db->prepare('SELECT ' . NombreProducto::sql($veterinaria_id) . ' FROM productos p WHERE p.id = ?');
+        $stmt->bind_param('i', $id);
+        $stmt->execute();
+        $v = (string)($stmt->get_result()->fetch_row()[0] ?? '');
+        $stmt->close();
+        return $v;
+    }
+
     /**
-     * Guarda el producto. El precio de venta se aplica según $alcance:
-     *  'todas'    → precio general (todas las sucursales); se borran los precios propios de cada sucursal
-     *  'sucursal' → solo $veterinaria_id: el precio general no cambia y la sucursal queda con su precio propio
+     * Guarda el producto. El nombre y el precio de venta llevan cada uno su alcance:
+     *  'todas'    → valor general (todas las sucursales); se borran los valores propios de cada sucursal
+     *  'sucursal' → solo $veterinaria_id: el valor general no cambia y la sucursal queda con el suyo propio
+     *  null       → no cambió: se conservan el valor general y los propios de cada sucursal
      */
-    public function actualizarConAlcance(int $id, array $datos, string $alcance, int $veterinaria_id): bool {
+    public function actualizarConAlcance(int $id, array $datos, ?string $alcanceNombre, ?string $alcancePrecio, int $veterinaria_id): bool {
+        $campos = [   // campo => [alcance, columna propia en inventario, tipo]
+            'nombre'       => [$alcanceNombre, 'nombre_sucursal', 's'],
+            'precio_venta' => [$alcancePrecio, 'precio_venta',    'd'],
+        ];
         $this->db->begin_transaction();
         try {
-            $nuevo = (float)$datos['precio_venta'];
-            if ($alcance === 'sucursal' && $veterinaria_id > 0) {
-                $r = $this->db->query('SELECT precio_venta FROM productos WHERE id = ' . (int)$id);
-                $datos['precio_venta'] = (float)($r->fetch_row()[0] ?? $nuevo);   // el general se queda como estaba
-            }
-            if (!$this->actualizar($id, $datos)) { $this->db->rollback(); return false; }
+            $general = $this->db->query('SELECT nombre, precio_venta FROM productos WHERE id = ' . (int)$id)->fetch_assoc();
+            if (!$general) { $this->db->rollback(); return false; }
 
-            if ($alcance === 'sucursal' && $veterinaria_id > 0) {
-                $stmt = $this->db->prepare(
-                    'INSERT INTO inventario (veterinaria_id, producto_id, stock, precio_venta) VALUES (?, ?, 0, ?)
-                     ON DUPLICATE KEY UPDATE precio_venta = VALUES(precio_venta)'
-                );
-                $stmt->bind_param('iid', $veterinaria_id, $id, $nuevo);
-                $stmt->execute();
-                $stmt->close();
-            } elseif ($alcance === 'todas') {
-                $this->db->query('UPDATE inventario SET precio_venta = NULL WHERE producto_id = ' . (int)$id);
+            $guardar = $datos;
+            foreach ($campos as $campo => [$alcance]) {
+                if ($alcance !== 'todas') $guardar[$campo] = $general[$campo];   // el general se queda como estaba
+            }
+            if (!$this->actualizar($id, $guardar)) { $this->db->rollback(); return false; }
+
+            foreach ($campos as $campo => [$alcance, $columna, $tipo]) {
+                if ($alcance === 'sucursal' && $veterinaria_id > 0) {
+                    $stmt = $this->db->prepare(
+                        "INSERT INTO inventario (veterinaria_id, producto_id, stock, $columna) VALUES (?, ?, 0, ?)
+                         ON DUPLICATE KEY UPDATE $columna = VALUES($columna)"
+                    );
+                    $stmt->bind_param('ii' . $tipo, $veterinaria_id, $id, $datos[$campo]);
+                    $stmt->execute();
+                    $stmt->close();
+                } elseif ($alcance === 'todas') {
+                    $this->db->query("UPDATE inventario SET $columna = NULL WHERE producto_id = " . (int)$id);
+                }
             }
             $this->db->commit();
             return true;

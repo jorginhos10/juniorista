@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 require_once ROOT . '/app/helpers/Seguridad.php';
 
 /**
@@ -271,7 +272,7 @@ class HospitalizacionModel {
               WHERE h.veterinaria_id = $vet GROUP BY a.medicamento ORDER BY COUNT(*) DESC LIMIT 100"
         );
         while ($r && ($row = $r->fetch_row())) $out[$row[0]] = true;
-        $r = $this->db->query("SELECT nombre FROM productos WHERE activo = 1 ORDER BY nombre ASC LIMIT 500");
+        $r = $this->db->query("SELECT " . NombreProducto::sql($vet, 'p') . " AS nombre FROM productos p WHERE p.activo = 1 ORDER BY nombre ASC LIMIT 500");
         while ($r && ($row = $r->fetch_row())) $out[$row[0]] = true;
         return array_keys($out);
     }

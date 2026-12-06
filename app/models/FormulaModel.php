@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 require_once ROOT . '/app/helpers/Seguridad.php';
 
 /**
@@ -156,11 +157,11 @@ class FormulaModel {
     public function getProductos(): array {
         $vet = Seguridad::sucursalActual();
         $r = $this->db->query(
-            "SELECT p.id, p.nombre, p.codigo, p.descripcion, p.unidad, p.categoria, COALESCE(inv.stock, 0) AS stock
+            "SELECT p.id, " . NombreProducto::sql($vet, 'p') . " AS nombre, p.codigo, p.descripcion, p.unidad, p.categoria, COALESCE(inv.stock, 0) AS stock
                FROM productos p
           LEFT JOIN inventario inv ON inv.producto_id = p.id AND inv.veterinaria_id = $vet
               WHERE p.activo = 1
-           ORDER BY p.nombre ASC"
+           ORDER BY nombre ASC"
         );
         return $r ? $r->fetch_all(MYSQLI_ASSOC) : [];
     }

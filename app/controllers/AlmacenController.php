@@ -196,15 +196,17 @@ class AlmacenController {
 
         $id = (int)($_GET['id'] ?? 0);
         if ($id > 0) {
-            // Cambio de precio de venta: solo en la veterinaria actual o en todas (se elige en la ventana de confirmación)
+            // Cambio de nombre o de precio de venta: solo en la veterinaria actual o en todas (se elige en la ventana de confirmación)
             $vet     = (int)($_SESSION['veterinaria_id'] ?? 0);
-            $alcance = ($_POST['alcance_precio'] ?? 'todas') === 'sucursal' ? 'sucursal' : 'todas';
-            $cambioPrecio = abs($this->model->precioVigente($id, $vet) - (float)$datos['precio_venta']) > 0.001;
-            $ok = $cambioPrecio
-                ? $this->model->actualizarConAlcance($id, $datos, $alcance, $vet)
-                : $this->model->actualizar($id, $datos);
+            $elegido = fn(string $campo) => ($_POST[$campo] ?? 'todas') === 'sucursal' && $vet > 0 ? 'sucursal' : 'todas';
+            $alcanceNombre = trim($this->model->nombreVigente($id, $vet)) !== $datos['nombre'] ? $elegido('alcance_nombre') : null;
+            $alcancePrecio = abs($this->model->precioVigente($id, $vet) - (float)$datos['precio_venta']) > 0.001 ? $elegido('alcance_precio') : null;
+            $ok = $this->model->actualizarConAlcance($id, $datos, $alcanceNombre, $alcancePrecio, $vet);
+            $donde = fn(string $a) => $a === 'sucursal' ? ' aplica solo en esta veterinaria.' : ' aplica en todas las veterinarias.';
             $_SESSION[$ok ? 'flash_success' : 'flash_error'] = $ok
-                ? 'Producto actualizado correctamente.' . ($cambioPrecio ? ($alcance === 'sucursal' ? ' El nuevo precio aplica solo en esta veterinaria.' : ' El nuevo precio aplica en todas las veterinarias.') : '')
+                ? 'Producto actualizado correctamente.'
+                    . ($alcanceNombre ? ' El nuevo nombre' . $donde($alcanceNombre) : '')
+                    . ($alcancePrecio ? ' El nuevo precio' . $donde($alcancePrecio) : '')
                 : 'Error al actualizar el producto.';
         } else {
             $ok = $this->model->crear($datos);

@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 
 /** No hay unidades suficientes para la salida pedida */
 class StockInsuficiente extends RuntimeException {}
@@ -235,7 +236,7 @@ class Inventario {
             $stock = (int)$fila['stock'];
             $nuevo = $stock + $cambio;
             if ($cambio < 0 && $nuevo < 0) {
-                $nombre = $this->nombreProducto($pid);
+                $nombre = $this->nombreProducto($pid, $veterinaria_id);
                 throw new StockInsuficiente("«{$nombre}»: stock insuficiente (se necesitan " . (-$cambio) . ", hay {$stock}).");
             }
             $this->ponerAlDia($veterinaria_id, $pid, $stock, $fila['kardex_stock']);
@@ -288,8 +289,8 @@ class Inventario {
         $stmt->close();
     }
 
-    private function nombreProducto(int $pid): string {
-        $r = $this->db->query('SELECT nombre FROM productos WHERE id = ' . $pid);
+    private function nombreProducto(int $pid, int $veterinaria_id): string {
+        $r = $this->db->query('SELECT ' . NombreProducto::sql($veterinaria_id, 'p') . ' FROM productos p WHERE p.id = ' . $pid);
         return (string)($r->fetch_row()[0] ?? "producto $pid");
     }
 
@@ -338,10 +339,10 @@ class Inventario {
     /** Productos cuyo stock cambió sin pasar por el sistema (aún sin anotar en el historial) */
     public function cambiosSinRegistrar(int $veterinaria_id): array {
         $stmt = $this->db->prepare(
-            'SELECT p.id, p.codigo, p.nombre, i.stock, i.kardex_stock AS saldo, i.stock - i.kardex_stock AS diferencia, i.updated_at
+            'SELECT p.id, p.codigo, ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS nombre, i.stock, i.kardex_stock AS saldo, i.stock - i.kardex_stock AS diferencia, i.updated_at
                FROM inventario i JOIN productos p ON p.id = i.producto_id
               WHERE i.veterinaria_id = ? AND i.kardex_stock IS NOT NULL AND i.stock <> i.kardex_stock
-           ORDER BY p.nombre'
+           ORDER BY nombre'
         );
         $stmt->bind_param('i', $veterinaria_id);
         $stmt->execute();
@@ -372,7 +373,7 @@ class Inventario {
      */
     public function conciliacionDocumentos(int $veterinaria_id): array {
         $v = (int)$veterinaria_id;
-        $sql = "SELECT p.id, p.codigo, p.nombre, COALESCE(i.stock, 0) AS stock,
+        $sql = "SELECT p.id, p.codigo, " . NombreProducto::sql($v, 'p') . " AS nombre, COALESCE(i.stock, 0) AS stock,
                        m.ingresos, m.traslados_salida, m.ventas, m.perdidas, m.descargos,
                        m.ingresos - m.traslados_salida - m.ventas - m.perdidas - m.descargos AS esperado,
                        COALESCE(i.stock, 0) - (m.ingresos - m.traslados_salida - m.ventas - m.perdidas - m.descargos) AS diferencia,
@@ -408,7 +409,7 @@ class Inventario {
              LEFT JOIN (SELECT producto_id, MAX(created_at) AS conteo FROM inventario_movimientos
                          WHERE veterinaria_id = $v AND tipo = 'ajuste_conteo' GROUP BY producto_id) k ON k.producto_id = m.producto_id
                  WHERE COALESCE(i.stock, 0) <> m.ingresos - m.traslados_salida - m.ventas - m.perdidas - m.descargos
-              ORDER BY ABS(COALESCE(i.stock, 0) - (m.ingresos - m.traslados_salida - m.ventas - m.perdidas - m.descargos)) DESC, p.nombre";
+              ORDER BY ABS(COALESCE(i.stock, 0) - (m.ingresos - m.traslados_salida - m.ventas - m.perdidas - m.descargos)) DESC, nombre";
         return $this->db->query($sql)->fetch_all(MYSQLI_ASSOC);
     }
 

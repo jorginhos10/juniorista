@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 require_once ROOT . '/app/models/Inventario.php';
 
 class VentaModel {
@@ -78,7 +79,7 @@ class VentaModel {
 
     public function getDetalles(int $venta_id): array {
         $stmt = $this->db->prepare(
-            'SELECT d.*, p.nombre AS producto_nombre, p.codigo, p.unidad
+            'SELECT d.*, ' . NombreProducto::sql('(SELECT veterinaria_id FROM ventas WHERE id = d.venta_id)', 'p') . ' AS producto_nombre, p.codigo, p.unidad
              FROM venta_detalles d
              JOIN productos p ON p.id = d.producto_id
              WHERE d.venta_id = ?'
@@ -118,7 +119,7 @@ class VentaModel {
                 vd.precio_unitario,
                 vd.descuento        AS desc_linea,
                 p.id                AS producto_id,
-                p.nombre            AS producto_nombre,
+                " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS producto_nombre,
                 p.codigo            AS producto_codigo,
                 p.unidad,
                 v.id                AS venta_id,
@@ -136,7 +137,7 @@ class VentaModel {
                AND v.estado != 'anulada'
                AND DATE(v.created_at) BETWEEN ? AND ?
                $filtroProd
-             ORDER BY v.created_at DESC, p.nombre ASC"
+             ORDER BY v.created_at DESC, producto_nombre ASC"
         );
         $stmt->bind_param('iss', $veterinaria_id, $desde, $hasta);
         $stmt->execute();
@@ -169,12 +170,12 @@ class VentaModel {
 
     public function getProductosVendidos(int $veterinaria_id): array {
         $stmt = $this->db->prepare(
-            "SELECT DISTINCT p.id, p.nombre, p.codigo
+            "SELECT DISTINCT p.id, " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS nombre, p.codigo
              FROM venta_detalles vd
              JOIN ventas v   ON v.id  = vd.venta_id
              JOIN productos p ON p.id = vd.producto_id
              WHERE v.veterinaria_id = ? AND v.estado != 'anulada'
-             ORDER BY p.nombre ASC"
+             ORDER BY nombre ASC"
         );
         $stmt->bind_param('i', $veterinaria_id);
         $stmt->execute();
@@ -231,7 +232,7 @@ class VentaModel {
 
     public function getTopProductos(int $veterinaria_id, string $desde, string $hasta): array {
         $stmt = $this->db->prepare(
-            "SELECT p.nombre, SUM(d.cantidad) AS total_unidades,
+            "SELECT " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS nombre, SUM(d.cantidad) AS total_unidades,
                     SUM(d.cantidad * d.precio_unitario) AS total_ingresos
              FROM venta_detalles d
              JOIN ventas v ON v.id = d.venta_id
@@ -256,7 +257,7 @@ class VentaModel {
      */
     public function getVentasPorArticulo(int $veterinaria_id, string $desde, string $hasta): array {
         $stmt = $this->db->prepare(
-            "SELECT p.id, p.codigo, p.nombre, p.unidad,
+            "SELECT p.id, p.codigo, " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS nombre, p.unidad,
                     SUM(d.cantidad) AS cantidad, SUM(d.subtotal) AS total,
                     MIN(d.precio_unitario) AS precio_min, MAX(d.precio_unitario) AS precio_max,
                     COUNT(DISTINCT v.id) AS ventas,
@@ -267,7 +268,7 @@ class VentaModel {
               WHERE v.veterinaria_id = ? AND v.estado != 'anulada'
                 AND DATE(v.created_at) BETWEEN ? AND ?
            GROUP BY p.id
-           ORDER BY p.nombre ASC"
+           ORDER BY nombre ASC"
         );
         $stmt->bind_param('iss', $veterinaria_id, $desde, $hasta);
         $stmt->execute();
@@ -412,7 +413,7 @@ class VentaModel {
         if (!$ids) return [];
         $marcas = implode(',', array_fill(0, count($ids), '?'));
         $stmt = $this->db->prepare(
-            "SELECT p.id, p.nombre, p.codigo, p.unidad, COALESCE(inv.precio_venta, p.precio_venta) AS precio_venta
+            "SELECT p.id, " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS nombre, p.codigo, p.unidad, COALESCE(inv.precio_venta, p.precio_venta) AS precio_venta
                FROM productos p LEFT JOIN inventario inv ON inv.producto_id = p.id AND inv.veterinaria_id = ?
               WHERE p.activo = 1 AND p.id IN ($marcas)");
         $stmt->bind_param('i' . str_repeat('i', count($ids)), $veterinaria_id, ...$ids);
@@ -426,13 +427,13 @@ class VentaModel {
     public function getProductos(int $veterinaria_id = 0): array {
         if ($veterinaria_id > 0) {
             $stmt = $this->db->prepare(
-                'SELECT p.id, p.nombre, p.codigo, p.unidad, COALESCE(inv.precio_venta, p.precio_venta) AS precio_venta, p.foto,
+                'SELECT p.id, ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS nombre, p.codigo, p.unidad, COALESCE(inv.precio_venta, p.precio_venta) AS precio_venta, p.foto,
                         COALESCE(inv.stock, 0) AS stock
                  FROM productos p
                  LEFT JOIN inventario inv ON inv.producto_id = p.id
                      AND inv.veterinaria_id = ?
                  WHERE p.activo = 1
-                 ORDER BY p.nombre ASC'
+                 ORDER BY nombre ASC'
             );
             $stmt->bind_param('i', $veterinaria_id);
             $stmt->execute();
@@ -466,7 +467,7 @@ class VentaModel {
             }
 
             $r = $this->db->query(
-                "SELECT pr.nombre, COALESCE(inv.stock, 0) AS stock
+                "SELECT " . NombreProducto::sql((int)$veterinaria_id, 'pr') . " AS nombre, COALESCE(inv.stock, 0) AS stock
                  FROM productos pr
                  LEFT JOIN inventario inv ON inv.producto_id = pr.id AND inv.veterinaria_id = $veterinaria_id
                  WHERE pr.id = $pid"

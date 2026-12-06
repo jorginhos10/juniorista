@@ -1,6 +1,7 @@
 <?php
 
 require_once ROOT . '/config/Database.php';
+require_once ROOT . '/app/helpers/NombreProducto.php';
 require_once ROOT . '/app/models/Inventario.php';
 
 class DescargoModel {
@@ -83,7 +84,7 @@ class DescargoModel {
         $ids = array_slice($ids, 0, 300);
         $marcas = implode(',', array_fill(0, count($ids), '?'));
         $stmt = $this->db->prepare(
-            "SELECT d.*, (d.cantidad * IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario)) AS subtotal, IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario) AS precio_unitario, p.nombre AS producto_nombre, p.codigo, p.unidad,
+            "SELECT d.*, (d.cantidad * IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario)) AS subtotal, IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario) AS precio_unitario, " . NombreProducto::sql((int)$veterinaria_id, 'p') . " AS producto_nombre, p.codigo, p.unidad,
                     u.nombre AS usuario_nombre
                FROM descargos d
                JOIN productos p ON p.id = d.producto_id
@@ -101,7 +102,7 @@ class DescargoModel {
     /** Productos de un acta de descargo (de la sucursal en sesión) con su producto y quien la registró */
     public function getActa(int $grupo, int $veterinaria_id): array {
         $stmt = $this->db->prepare(
-            'SELECT d.*, (d.cantidad * IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario)) AS subtotal, IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario) AS precio_unitario, p.nombre AS producto_nombre, p.codigo, p.unidad,
+            'SELECT d.*, (d.cantidad * IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario)) AS subtotal, IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario) AS precio_unitario, ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS producto_nombre, p.codigo, p.unidad,
                     u.nombre AS usuario_nombre
                FROM descargos d
                JOIN productos p ON p.id = d.producto_id
@@ -126,11 +127,11 @@ class DescargoModel {
     /** Productos con stock disponible en la sucursal */
     public function getProductosConStock(int $veterinaria_id): array {
         $stmt = $this->db->prepare(
-            'SELECT p.id, p.nombre, p.codigo, p.unidad, p.precio_compra, inv.stock
+            'SELECT p.id, ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS nombre, p.codigo, p.unidad, p.precio_compra, inv.stock
                FROM inventario inv
                JOIN productos p ON p.id = inv.producto_id
               WHERE inv.veterinaria_id = ? AND inv.stock > 0 AND p.activo = 1
-           ORDER BY p.nombre ASC'
+           ORDER BY nombre ASC'
         );
         $stmt->bind_param('i', $veterinaria_id);
         $stmt->execute();
@@ -141,7 +142,7 @@ class DescargoModel {
 
     public function getRango(int $veterinaria_id, string $desde, string $hasta, string $motivo = ''): array {
         $sql = 'SELECT d.*, (d.cantidad * IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario)) AS subtotal, IF(d.precio_unitario <= 1 AND p.precio_venta > 1, p.precio_venta, d.precio_unitario) AS precio_unitario,
-                       p.nombre AS producto_nombre, p.codigo, p.unidad, u.nombre AS usuario_nombre
+                       ' . NombreProducto::sql((int)$veterinaria_id, 'p') . ' AS producto_nombre, p.codigo, p.unidad, u.nombre AS usuario_nombre
                   FROM descargos d
                   JOIN productos p ON p.id = d.producto_id
              LEFT JOIN usuarios u ON u.id = d.usuario_id
