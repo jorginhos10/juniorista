@@ -37,7 +37,6 @@ class VencimientoModel {
              JOIN ingresos i   ON i.id = d.ingreso_id AND i.veterinaria_id = ? AND COALESCE(i.tipo, '') <> 'transferencia_salida'
              JOIN productos p  ON p.id = d.producto_id
              JOIN inventario inv ON inv.producto_id = d.producto_id AND inv.veterinaria_id = i.veterinaria_id AND inv.stock > 0
-             WHERE d.fecha_vencimiento IS NOT NULL
              ORDER BY d.producto_id, i.created_at DESC, d.id DESC"
         );
         $stmt->bind_param('i', $veterinaria_id);
@@ -45,7 +44,8 @@ class VencimientoModel {
         $filas = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
         $stmt->close();
 
-        // Por producto: del ingreso más nuevo al más viejo hasta cubrir el stock
+        // Por producto: del ingreso más nuevo al más viejo hasta cubrir el stock. Las líneas sin fecha también
+        // cuentan para cubrir el stock (así no se le atribuyen existencias a un lote viejo), pero no se listan.
         $lotes = [];
         $restante = [];
         $hoy = new DateTimeImmutable('today');
@@ -55,7 +55,7 @@ class VencimientoModel {
             if ($restante[$pid] <= 0) continue;
             $unidades = min((int)$f['cantidad'], $restante[$pid]);
             $restante[$pid] -= (int)$f['cantidad'];
-            if ($unidades <= 0) continue;
+            if ($unidades <= 0 || !$f['fecha_vencimiento']) continue;
 
             $dias = (int)$hoy->diff(new DateTimeImmutable($f['fecha_vencimiento']))->format('%r%a');
             $lotes[] = [
