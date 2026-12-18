@@ -392,6 +392,11 @@ switch ($uri) {
         (new HistorialController())->index();
         break;
 
+    case 'historial/epicrisis':
+        require_once ROOT . '/app/controllers/HistorialController.php';
+        (new HistorialController())->epicrisis();
+        break;
+
     case 'historial/guardar':
         require_once ROOT . '/app/controllers/HistorialController.php';
         (new HistorialController())->guardar();

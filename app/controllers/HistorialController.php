@@ -84,6 +84,38 @@ class HistorialController {
         ]);
     }
 
+    /** Epicrisis del paciente: resumen de su historia clínica y hospitalizaciones, descargable en PDF */
+    public function epicrisis(): void {
+        $mascota_id = (int)($_GET['mascota'] ?? 0);
+        $mascota    = null;
+        foreach ($this->model->getMascotas() as $m) {
+            if ((int)$m['id'] === $mascota_id) { $mascota = $m; break; }
+        }
+        if (!$mascota) {
+            $this->redirect('historial');
+        }
+
+        $hospital = [];
+        if (Permisos::puede('hospitalizacion')) {
+            $hm = new HospitalizacionModel();
+            foreach ($hm->getPorMascota($mascota_id) as $h) {
+                $h['aplicaciones']  = $hm->getAplicaciones((int)$h['id']);
+                $h['observaciones'] = $hm->getObservaciones((int)$h['id']);
+                $hospital[] = $h;
+            }
+        }
+
+        require_once ROOT . '/app/models/FacturacionModel.php';
+        require_once ROOT . '/app/helpers/EpicrisisPdf.php';
+        $sucursal = (new FacturacionModel())->getSucursal(Seguridad::sucursalActual());
+        $pdf = (new EpicrisisPdf())->generar(
+            $mascota, $this->model->getRegistros($mascota_id), $hospital, $sucursal,
+            (string)$_SESSION['usuario_nombre'], HistorialModel::TIPOS
+        );
+        $limpio = trim(preg_replace('/[^A-Za-z0-9]+/', '_', iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $mascota['nombre']) ?: 'paciente'), '_');
+        $pdf->descargar('Epicrisis_' . ($limpio ?: 'paciente') . '_' . date('Ymd'));
+    }
+
     public function guardar(): void {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
             $this->redirect('historial');

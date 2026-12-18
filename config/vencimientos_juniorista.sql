@@ -15,10 +15,10 @@ SET @q := IF(@c = 0, 'ALTER TABLE ingreso_detalles ADD COLUMN fecha_vencimiento 
 PREPARE s FROM @q; EXECUTE s; DEALLOCATE PREPARE s;
 
 DROP TEMPORARY TABLE IF EXISTS tmp_venc_jr;
+-- El nombre hereda la codificacion y collation de la tabla productos
 CREATE TEMPORARY TABLE tmp_venc_jr (
-  nombre varchar(200) NOT NULL,
-  fecha  date NOT NULL
-) DEFAULT CHARSET=utf8;
+  fecha date NULL
+) SELECT nombre FROM productos LIMIT 0;
 
 INSERT INTO tmp_venc_jr (nombre, fecha) VALUES
   ('ACIFLUX SUSPENSION ORAL 50 ML LAB CARVAL', '2028-09-01'),

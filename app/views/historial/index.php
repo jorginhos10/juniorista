@@ -224,6 +224,9 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT;
                                 <div class="d-flex gap-2 flex-wrap">
                                     <a href="<?= BASE_URL ?>/historial/imprimir?mascota=<?= $mascota['id'] ?>" target="_blank" class="btn btn-sm btn-outline-secondary">
                                         <i class="bi bi-printer me-1"></i>Imprimir historia
+                                    </a>
+                                    <a href="<?= BASE_URL ?>/historial/epicrisis?mascota=<?= $mascota['id'] ?>" class="btn btn-sm btn-outline-success" title="Descargar el resumen de la historia clínica y hospitalizaciones en PDF">
+                                        <i class="bi bi-file-earmark-pdf me-1"></i>Descargar epicrisis
                                     </a>                                    <?php if (Permisos::puede('formulas')): ?>
                                     <a href="<?= BASE_URL ?>/formulas/nueva?mascota=<?= $mascota['id'] ?>" class="btn btn-sm btn-outline-primary">
                                         <i class="bi bi-prescription2 me-1"></i>Fórmula médica
